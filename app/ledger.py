@@ -3,15 +3,23 @@
 Money is stored as integer minor units (kobo, cents). Entries are append
 only: a mistake is fixed with a reversing entry, never by editing history.
 Every journal entry must balance, total debits equal total credits.
+
+State can be persisted to SQLite by passing ``db_path``. Without it the
+ledger is in memory only, which is what the unit tests use. Accounts and
+entries created through the API are scoped to the API key that created
+them, so one sandbox visitor cannot see or touch another visitor's books.
 """
 from __future__ import annotations
 
 import hashlib
 import secrets
+import sqlite3
+import threading
 import uuid
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
+from pathlib import Path
 
 
 class AccountType(str, Enum):
@@ -30,6 +38,14 @@ class LedgerError(ValueError):
     pass
 
 
+class NotFoundError(LedgerError):
+    pass
+
+
+class ConflictError(LedgerError):
+    pass
+
+
 @dataclass
 class Account:
     id: str
@@ -37,6 +53,7 @@ class Account:
     type: AccountType
     currency: str
     created_at: datetime
+    owner_key_id: str | None = None
 
 
 @dataclass
@@ -55,6 +72,7 @@ class JournalEntry:
     created_at: datetime
     reverses_entry_id: str | None = None
     reversed_by_entry_id: str | None = None
+    owner_key_id: str | None = None
 
 
 @dataclass
@@ -70,50 +88,244 @@ def hash_api_key(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    owner_key_id TEXT,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entries (
+    id TEXT PRIMARY KEY,
+    owner_key_id TEXT,
+    description TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    reverses_entry_id TEXT,
+    reversed_by_entry_id TEXT,
+    UNIQUE (owner_key_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS entry_lines (
+    entry_id TEXT NOT NULL REFERENCES entries (id),
+    position INTEGER NOT NULL,
+    account_id TEXT NOT NULL,
+    debit_minor INTEGER NOT NULL,
+    credit_minor INTEGER NOT NULL,
+    PRIMARY KEY (entry_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts (owner_key_id);
+CREATE INDEX IF NOT EXISTS idx_entries_owner ON entries (owner_key_id);
+"""
+
+
 class Ledger:
-    def __init__(self) -> None:
+    def __init__(self, db_path: str | Path | None = None) -> None:
         self.accounts: dict[str, Account] = {}
         self.entries: dict[str, JournalEntry] = {}
-        self._by_idempotency: dict[str, str] = {}
+        self._by_idempotency: dict[tuple[str | None, str], str] = {}
         self.api_keys: dict[str, ApiKey] = {}
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        if db_path is not None:
+            self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if str(db_path) != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
+            self._load()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    # Persistence ---------------------------------------------------------
+    def _load(self) -> None:
+        assert self._conn is not None
+        for row in self._conn.execute("SELECT * FROM api_keys ORDER BY rowid"):
+            key = ApiKey(
+                id=row["id"],
+                name=row["name"],
+                key_hash=row["key_hash"],
+                created_at=datetime.fromisoformat(row["created_at"]),
+                revoked=bool(row["revoked"]),
+            )
+            self.api_keys[key.key_hash] = key
+        for row in self._conn.execute("SELECT * FROM accounts ORDER BY rowid"):
+            account = Account(
+                id=row["id"],
+                name=row["name"],
+                type=AccountType(row["type"]),
+                currency=row["currency"],
+                created_at=datetime.fromisoformat(row["created_at"]),
+                owner_key_id=row["owner_key_id"],
+            )
+            self.accounts[account.id] = account
+        lines: dict[str, list[Line]] = {}
+        for row in self._conn.execute(
+            "SELECT * FROM entry_lines ORDER BY entry_id, position"
+        ):
+            lines.setdefault(row["entry_id"], []).append(
+                Line(row["account_id"], row["debit_minor"], row["credit_minor"])
+            )
+        for row in self._conn.execute("SELECT * FROM entries ORDER BY rowid"):
+            entry = JournalEntry(
+                id=row["id"],
+                description=row["description"],
+                lines=lines.get(row["id"], []),
+                idempotency_key=row["idempotency_key"],
+                created_at=datetime.fromisoformat(row["created_at"]),
+                reverses_entry_id=row["reverses_entry_id"],
+                reversed_by_entry_id=row["reversed_by_entry_id"],
+                owner_key_id=row["owner_key_id"],
+            )
+            self.entries[entry.id] = entry
+            self._by_idempotency[(entry.owner_key_id, entry.idempotency_key)] = entry.id
+
+    def _persist_api_key(self, key: ApiKey) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO api_keys (id, name, key_hash, created_at, revoked)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (key.id, key.name, key.key_hash, key.created_at.isoformat(), int(key.revoked)),
+            )
+
+    def _persist_account(self, account: Account) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO accounts (id, owner_key_id, name, type, currency, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    account.id,
+                    account.owner_key_id,
+                    account.name,
+                    account.type.value,
+                    account.currency,
+                    account.created_at.isoformat(),
+                ),
+            )
+
+    def _persist_entry(self, entry: JournalEntry) -> None:
+        if self._conn is None:
+            return
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO entries (id, owner_key_id, description, idempotency_key,"
+                " created_at, reverses_entry_id, reversed_by_entry_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    entry.id,
+                    entry.owner_key_id,
+                    entry.description,
+                    entry.idempotency_key,
+                    entry.created_at.isoformat(),
+                    entry.reverses_entry_id,
+                    entry.reversed_by_entry_id,
+                ),
+            )
+            self._conn.executemany(
+                "INSERT INTO entry_lines"
+                " (entry_id, position, account_id, debit_minor, credit_minor)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [
+                    (entry.id, i, line.account_id, line.debit_minor, line.credit_minor)
+                    for i, line in enumerate(entry.lines)
+                ],
+            )
+            if entry.reverses_entry_id:
+                # Mark the original reversed in the same transaction, so a
+                # crash cannot leave a reversal that looks unapplied.
+                self._conn.execute(
+                    "UPDATE entries SET reversed_by_entry_id = ? WHERE id = ?",
+                    (entry.id, entry.reverses_entry_id),
+                )
 
     # API keys -----------------------------------------------------------
     def create_api_key(self, name: str) -> tuple[ApiKey, str]:
-        raw = "lk_" + secrets.token_urlsafe(32)
-        key = ApiKey(
-            id=str(uuid.uuid4()),
-            name=name,
-            key_hash=hash_api_key(raw),
-            created_at=datetime.now(timezone.utc),
-        )
-        self.api_keys[key.key_hash] = key
-        return key, raw
+        with self._lock:
+            raw = "lk_" + secrets.token_urlsafe(32)
+            key = ApiKey(
+                id=str(uuid.uuid4()),
+                name=name,
+                key_hash=hash_api_key(raw),
+                created_at=_now(),
+            )
+            self._persist_api_key(key)
+            self.api_keys[key.key_hash] = key
+            return key, raw
+
+    def authenticate(self, raw: str) -> ApiKey | None:
+        key = self.api_keys.get(hash_api_key(raw))
+        if key is None or key.revoked:
+            return None
+        return key
 
     def verify_api_key(self, raw: str) -> bool:
-        key = self.api_keys.get(hash_api_key(raw))
-        return bool(key and not key.revoked)
+        return self.authenticate(raw) is not None
 
     # Accounts -----------------------------------------------------------
-    def create_account(self, name: str, type: AccountType, currency: str) -> Account:
-        if not name.strip():
-            raise LedgerError("account name must not be empty")
-        if len(currency) != 3 or not currency.isalpha():
-            raise LedgerError("currency must be a 3 letter code")
-        account = Account(
-            id=str(uuid.uuid4()),
-            name=name.strip(),
-            type=type,
-            currency=currency.upper(),
-            created_at=datetime.now(timezone.utc),
-        )
-        self.accounts[account.id] = account
+    def create_account(
+        self,
+        name: str,
+        type: AccountType,
+        currency: str,
+        owner_key_id: str | None = None,
+    ) -> Account:
+        with self._lock:
+            if not name.strip():
+                raise LedgerError("account name must not be empty")
+            currency = currency.strip().upper()
+            if len(currency) != 3 or not currency.isalpha():
+                raise LedgerError("currency must be a 3 letter code")
+            account = Account(
+                id=str(uuid.uuid4()),
+                name=name.strip(),
+                type=type,
+                currency=currency,
+                created_at=_now(),
+                owner_key_id=owner_key_id,
+            )
+            self._persist_account(account)
+            self.accounts[account.id] = account
+            return account
+
+    def get_account(
+        self, account_id: str, owner_key_id: str | None = None
+    ) -> Account:
+        account = self.accounts.get(account_id)
+        # Another owner's account reads as not found, so ids do not leak.
+        if account is None or (
+            owner_key_id is not None and account.owner_key_id != owner_key_id
+        ):
+            raise NotFoundError("account not found")
         return account
 
-    def get_account(self, account_id: str) -> Account:
-        account = self.accounts.get(account_id)
-        if account is None:
-            raise LedgerError("account not found")
-        return account
+    def list_accounts(self, owner_key_id: str | None = None) -> list[Account]:
+        return [
+            a
+            for a in self.accounts.values()
+            if owner_key_id is None or a.owner_key_id == owner_key_id
+        ]
 
     # Entries ------------------------------------------------------------
     def post_entry(
@@ -122,72 +334,135 @@ class Ledger:
         lines: list[Line],
         idempotency_key: str,
         reverses_entry_id: str | None = None,
+        owner_key_id: str | None = None,
     ) -> JournalEntry:
-        if not idempotency_key.strip():
-            raise LedgerError("idempotency key is required")
-        existing_id = self._by_idempotency.get(idempotency_key)
-        if existing_id:
-            return self.entries[existing_id]
-        if len(lines) < 2:
-            raise LedgerError("an entry needs at least two lines")
-        currencies = set()
-        total_debit = 0
-        total_credit = 0
-        for line in lines:
-            account = self.get_account(line.account_id)
-            currencies.add(account.currency)
-            if line.debit_minor < 0 or line.credit_minor < 0:
-                raise LedgerError("amounts must not be negative")
-            if (line.debit_minor > 0) == (line.credit_minor > 0):
-                raise LedgerError("each line is either a debit or a credit")
-            total_debit += line.debit_minor
-            total_credit += line.credit_minor
-        if len(currencies) != 1:
-            raise LedgerError("all lines must share one currency")
-        if total_debit != total_credit:
-            raise LedgerError("entry does not balance")
-        if total_debit == 0:
-            raise LedgerError("entry amount must be greater than zero")
-        entry = JournalEntry(
-            id=str(uuid.uuid4()),
-            description=description.strip(),
-            lines=lines,
-            idempotency_key=idempotency_key,
-            created_at=datetime.now(timezone.utc),
-            reverses_entry_id=reverses_entry_id,
-        )
-        self.entries[entry.id] = entry
-        self._by_idempotency[idempotency_key] = entry.id
+        with self._lock:
+            if not idempotency_key.strip():
+                raise LedgerError("idempotency key is required")
+            if not description.strip():
+                raise LedgerError("description must not be empty")
+            existing_id = self._by_idempotency.get((owner_key_id, idempotency_key))
+            if existing_id:
+                existing = self.entries[existing_id]
+                same_lines = sorted(
+                    (l.account_id, l.debit_minor, l.credit_minor) for l in lines
+                ) == sorted(
+                    (l.account_id, l.debit_minor, l.credit_minor)
+                    for l in existing.lines
+                )
+                if (
+                    existing.description != description.strip()
+                    or not same_lines
+                    or existing.reverses_entry_id != reverses_entry_id
+                ):
+                    raise ConflictError(
+                        "idempotency key already used with a different entry"
+                    )
+                return existing
+            if len(lines) < 2:
+                raise LedgerError("an entry needs at least two lines")
+            currencies = set()
+            total_debit = 0
+            total_credit = 0
+            for line in lines:
+                account = self.get_account(line.account_id, owner_key_id)
+                currencies.add(account.currency)
+                if type(line.debit_minor) is not int or type(line.credit_minor) is not int:
+                    raise LedgerError("amounts must be integer minor units")
+                if line.debit_minor < 0 or line.credit_minor < 0:
+                    raise LedgerError("amounts must not be negative")
+                if (line.debit_minor > 0) == (line.credit_minor > 0):
+                    raise LedgerError("each line is either a debit or a credit")
+                total_debit += line.debit_minor
+                total_credit += line.credit_minor
+            if len(currencies) != 1:
+                raise LedgerError("all lines must share one currency")
+            if total_debit != total_credit:
+                raise LedgerError("entry does not balance")
+            if total_debit == 0:
+                raise LedgerError("entry amount must be greater than zero")
+            entry = JournalEntry(
+                id=str(uuid.uuid4()),
+                description=description.strip(),
+                lines=list(lines),
+                idempotency_key=idempotency_key,
+                created_at=_now(),
+                reverses_entry_id=reverses_entry_id,
+                owner_key_id=owner_key_id,
+            )
+            self._persist_entry(entry)
+            self.entries[entry.id] = entry
+            self._by_idempotency[(owner_key_id, idempotency_key)] = entry.id
+            if reverses_entry_id and reverses_entry_id in self.entries:
+                self.entries[reverses_entry_id].reversed_by_entry_id = entry.id
+            return entry
+
+    def get_entry(
+        self, entry_id: str, owner_key_id: str | None = None
+    ) -> JournalEntry:
+        entry = self.entries.get(entry_id)
+        if entry is None or (
+            owner_key_id is not None and entry.owner_key_id != owner_key_id
+        ):
+            raise NotFoundError("entry not found")
         return entry
 
-    def reverse_entry(self, entry_id: str, idempotency_key: str) -> JournalEntry:
-        original = self.entries.get(entry_id)
-        if original is None:
-            raise LedgerError("entry not found")
-        if original.reversed_by_entry_id:
-            raise LedgerError("entry has already been reversed")
-        flipped = [
-            Line(
-                account_id=line.account_id,
-                debit_minor=line.credit_minor,
-                credit_minor=line.debit_minor,
-            )
-            for line in original.lines
+    def list_entries(self, owner_key_id: str | None = None) -> list[JournalEntry]:
+        return [
+            e
+            for e in self.entries.values()
+            if owner_key_id is None or e.owner_key_id == owner_key_id
         ]
-        reversal = self.post_entry(
-            description=f"Reversal of: {original.description}",
-            lines=flipped,
-            idempotency_key=idempotency_key,
-            reverses_entry_id=original.id,
-        )
-        original.reversed_by_entry_id = reversal.id
-        return reversal
+
+    def reverse_entry(
+        self,
+        entry_id: str,
+        idempotency_key: str,
+        owner_key_id: str | None = None,
+    ) -> JournalEntry:
+        with self._lock:
+            original = self.get_entry(entry_id, owner_key_id)
+            # A retry of the same reversal returns the reversal, so a
+            # network failure after posting is safe to retry.
+            existing_id = self._by_idempotency.get((owner_key_id, idempotency_key))
+            if existing_id:
+                existing = self.entries[existing_id]
+                if existing.reverses_entry_id == original.id:
+                    return existing
+                raise ConflictError(
+                    "idempotency key already used with a different entry"
+                )
+            if original.reverses_entry_id:
+                raise ConflictError(
+                    "a reversal entry cannot be reversed, post a new entry instead"
+                )
+            if original.reversed_by_entry_id:
+                raise ConflictError("entry has already been reversed")
+            flipped = [
+                Line(
+                    account_id=line.account_id,
+                    debit_minor=line.credit_minor,
+                    credit_minor=line.debit_minor,
+                )
+                for line in original.lines
+            ]
+            return self.post_entry(
+                description=f"Reversal of: {original.description}",
+                lines=flipped,
+                idempotency_key=idempotency_key,
+                reverses_entry_id=original.id,
+                owner_key_id=owner_key_id,
+            )
 
     # Balances -----------------------------------------------------------
-    def balance_minor(self, account_id: str) -> int:
-        account = self.get_account(account_id)
+    def balance_minor(
+        self, account_id: str, owner_key_id: str | None = None
+    ) -> int:
+        account = self.get_account(account_id, owner_key_id)
         total = 0
         for entry in self.entries.values():
+            if owner_key_id is not None and entry.owner_key_id != owner_key_id:
+                continue
             for line in entry.lines:
                 if line.account_id != account_id:
                     continue
@@ -197,5 +472,10 @@ class Ledger:
                     total += line.credit_minor - line.debit_minor
         return total
 
-    def trial_balance(self) -> dict[str, int]:
-        return {aid: self.balance_minor(aid) for aid in self.accounts}
+    def trial_balance(
+        self, owner_key_id: str | None = None
+    ) -> dict[str, int]:
+        return {
+            a.id: self.balance_minor(a.id, owner_key_id)
+            for a in self.list_accounts(owner_key_id)
+        }
