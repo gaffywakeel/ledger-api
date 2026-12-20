@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 from time import time
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.ledger import (
@@ -155,6 +155,43 @@ def get_account(account_id: str, key: Annotated[ApiKey, Depends(require_key)]) -
         return account_out(ledger.get_account(account_id, key.id), key.id)
     except LedgerError as exc:
         raise _raise_for(exc) from None
+
+
+@app.get("/accounts/{account_id}/statement")
+def get_statement(
+    account_id: str,
+    key: Annotated[ApiKey, Depends(require_key)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    try:
+        statement = ledger.statement(
+            account_id, owner_key_id=key.id, limit=limit, offset=offset
+        )
+    except LedgerError as exc:
+        raise _raise_for(exc) from None
+    return {
+        "account": account_out(statement.account, key.id),
+        "opening_balance_minor": statement.opening_balance_minor,
+        "closing_balance_minor": statement.closing_balance_minor,
+        "total": statement.total,
+        "limit": statement.limit,
+        "offset": statement.offset,
+        "has_more": statement.has_more,
+        "lines": [
+            {
+                "entry_id": line.entry_id,
+                "description": line.description,
+                "debit_minor": line.debit_minor,
+                "credit_minor": line.credit_minor,
+                "running_balance_minor": line.running_balance_minor,
+                "reverses_entry_id": line.reverses_entry_id,
+                "reversed_by_entry_id": line.reversed_by_entry_id,
+                "created_at": line.created_at.isoformat(),
+            }
+            for line in statement.lines
+        ],
+    }
 
 
 @app.post("/entries", status_code=201)

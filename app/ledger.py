@@ -76,6 +76,33 @@ class JournalEntry:
 
 
 @dataclass
+class StatementLine:
+    entry_id: str
+    description: str
+    debit_minor: int
+    credit_minor: int
+    running_balance_minor: int
+    created_at: datetime
+    reverses_entry_id: str | None = None
+    reversed_by_entry_id: str | None = None
+
+
+@dataclass
+class Statement:
+    account: Account
+    lines: list[StatementLine]
+    total: int
+    limit: int
+    offset: int
+    opening_balance_minor: int
+    closing_balance_minor: int
+
+    @property
+    def has_more(self) -> bool:
+        return self.offset + len(self.lines) < self.total
+
+
+@dataclass
 class ApiKey:
     id: str
     name: str
@@ -455,6 +482,14 @@ class Ledger:
             )
 
     # Balances -----------------------------------------------------------
+    @staticmethod
+    def _signed_minor(account: Account, line: Line) -> int:
+        # Signed the way the account grows: debit normal accounts grow
+        # with debits, the rest grow with credits.
+        if account.type in DEBIT_NORMAL:
+            return line.debit_minor - line.credit_minor
+        return line.credit_minor - line.debit_minor
+
     def balance_minor(
         self, account_id: str, owner_key_id: str | None = None
     ) -> int:
@@ -466,11 +501,71 @@ class Ledger:
             for line in entry.lines:
                 if line.account_id != account_id:
                     continue
-                if account.type in DEBIT_NORMAL:
-                    total += line.debit_minor - line.credit_minor
-                else:
-                    total += line.credit_minor - line.debit_minor
+                total += self._signed_minor(account, line)
         return total
+
+    def statement(
+        self,
+        account_id: str,
+        owner_key_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Statement:
+        """One page of an account statement, oldest line first.
+
+        Running balances cover the whole history, not just the page, so
+        page two opens where page one closed. ``opening_balance_minor``
+        is the balance before the first line on the page and
+        ``closing_balance_minor`` is the balance after the last one.
+        Another owner's account reads as not found, like everywhere else.
+        """
+        if limit < 1:
+            raise LedgerError("limit must be at least 1")
+        if offset < 0:
+            raise LedgerError("offset must not be negative")
+        account = self.get_account(account_id, owner_key_id)
+        lines: list[StatementLine] = []
+        running = 0
+        opening = 0
+        seen = 0
+        # Insertion order is posting order, so tied timestamps still
+        # read in the order the entries actually landed.
+        for entry in self.entries.values():
+            if owner_key_id is not None and entry.owner_key_id != owner_key_id:
+                continue
+            for line in entry.lines:
+                if line.account_id != account_id:
+                    continue
+                if seen == offset:
+                    opening = running
+                running += self._signed_minor(account, line)
+                if offset <= seen < offset + limit:
+                    lines.append(
+                        StatementLine(
+                            entry_id=entry.id,
+                            description=entry.description,
+                            debit_minor=line.debit_minor,
+                            credit_minor=line.credit_minor,
+                            running_balance_minor=running,
+                            created_at=entry.created_at,
+                            reverses_entry_id=entry.reverses_entry_id,
+                            reversed_by_entry_id=entry.reversed_by_entry_id,
+                        )
+                    )
+                seen += 1
+        if offset >= seen:
+            # A page past the end opens and closes at the full balance.
+            opening = running
+        closing = lines[-1].running_balance_minor if lines else opening
+        return Statement(
+            account=account,
+            lines=lines,
+            total=seen,
+            limit=limit,
+            offset=offset,
+            opening_balance_minor=opening,
+            closing_balance_minor=closing,
+        )
 
     def trial_balance(
         self, owner_key_id: str | None = None

@@ -14,6 +14,7 @@ with reversing entries, and idempotency keys make retries safe.
 - Idempotent posting, safe to retry after a network failure. Reusing a key
   with a different entry is a conflict, not a silent duplicate
 - Balances and trial balance derived from entries, never stored counters
+- Account statements with running balances and pagination
 - API keys hashed at rest, shown once, per key rate limiting
 - Each API key sees only its own accounts and entries
 - State persists to SQLite when `LEDGER_DB_PATH` is set, so keys, accounts,
@@ -37,6 +38,26 @@ Environment variables:
 - `RATE_LIMIT_PER_MINUTE`: per API key request limit, default 120.
 - `SANDBOX_RATE_LIMIT_PER_MINUTE`: sandbox key issuance per client, default 10.
 
+## Account statements
+
+`GET /accounts/{account_id}/statement` returns the account history oldest
+first, one line per journal line that touched the account. Each line carries
+its debit, credit, and the running balance after it, signed the way the
+account type grows. The response also carries `opening_balance_minor` (the
+balance before the first line on the page), `closing_balance_minor` (after
+the last line on the page), `total`, and `has_more`.
+
+Pagination is `limit` (default 50, max 200) and `offset` (default 0).
+Running balances cover the full history, so page two opens where page one
+closed. An account with no entries returns an empty statement with zero
+balances. Statements are scoped to the API key like everything else, so
+another key's account reads as not found.
+
+```bash
+curl -H "X-API-Key: $KEY" \
+  "http://localhost:8000/accounts/$ACCOUNT_ID/statement?limit=2&offset=0"
+```
+
 ## Tests
 
 ```bash
@@ -55,5 +76,4 @@ and Redis.
 
 ## Roadmap
 
-Account statements with running balances, API key scopes, webhooks on entry
-posting, and a small demo dashboard.
+API key scopes, webhooks on entry posting, and a small demo dashboard.

@@ -235,3 +235,164 @@ def test_sandbox_key_issuance_is_rate_limited(client, monkeypatch):
     assert client.post("/sandbox/api-keys").status_code == 201
     assert client.post("/sandbox/api-keys").status_code == 201
     assert client.post("/sandbox/api-keys").status_code == 429
+
+
+def _post_sale(led, cash, revenue, amount, key):
+    return led.post_entry(
+        "Sale",
+        [Line(cash.id, debit_minor=amount), Line(revenue.id, credit_minor=amount)],
+        key,
+    )
+
+
+def test_statement_running_balances_for_debit_and_credit_normal(book):
+    led, cash, revenue = book
+    _post_sale(led, cash, revenue, 5000, "stmt-sale-1")
+    led.post_entry(
+        "Refund",
+        [Line(revenue.id, debit_minor=1500), Line(cash.id, credit_minor=1500)],
+        "stmt-refund-1",
+    )
+    _post_sale(led, cash, revenue, 2000, "stmt-sale-2")
+
+    cash_stmt = led.statement(cash.id)
+    assert [line.description for line in cash_stmt.lines] == ["Sale", "Refund", "Sale"]
+    assert [(line.debit_minor, line.credit_minor) for line in cash_stmt.lines] == [
+        (5000, 0),
+        (0, 1500),
+        (2000, 0),
+    ]
+    assert [line.running_balance_minor for line in cash_stmt.lines] == [5000, 3500, 5500]
+    assert cash_stmt.opening_balance_minor == 0
+    assert cash_stmt.closing_balance_minor == 5500
+    assert cash_stmt.closing_balance_minor == led.balance_minor(cash.id)
+    assert cash_stmt.total == 3
+    assert cash_stmt.has_more is False
+
+    # Revenue grows with credits, so its running balance signs flip.
+    revenue_stmt = led.statement(revenue.id)
+    assert [(line.debit_minor, line.credit_minor) for line in revenue_stmt.lines] == [
+        (0, 5000),
+        (1500, 0),
+        (0, 2000),
+    ]
+    assert [line.running_balance_minor for line in revenue_stmt.lines] == [5000, 3500, 5500]
+    assert revenue_stmt.closing_balance_minor == led.balance_minor(revenue.id)
+
+
+def test_statement_pagination_keeps_running_balance(book):
+    led, cash, revenue = book
+    for i, amount in enumerate([1000, 2000, 3000, 4000], start=1):
+        _post_sale(led, cash, revenue, amount, f"stmt-page-{i}")
+
+    page1 = led.statement(cash.id, limit=3, offset=0)
+    assert [line.running_balance_minor for line in page1.lines] == [1000, 3000, 6000]
+    assert page1.opening_balance_minor == 0
+    assert page1.closing_balance_minor == 6000
+    assert page1.total == 4
+    assert page1.has_more is True
+
+    page2 = led.statement(cash.id, limit=3, offset=3)
+    assert [line.running_balance_minor for line in page2.lines] == [10000]
+    # Page two opens where page one closed, it does not restart at zero.
+    assert page2.opening_balance_minor == 6000
+    assert page2.closing_balance_minor == 10000
+    assert page2.has_more is False
+
+    past_end = led.statement(cash.id, limit=3, offset=10)
+    assert past_end.lines == []
+    assert past_end.opening_balance_minor == 10000
+    assert past_end.closing_balance_minor == 10000
+    assert past_end.total == 4
+    assert past_end.has_more is False
+
+    with pytest.raises(LedgerError, match="limit"):
+        led.statement(cash.id, limit=0)
+    with pytest.raises(LedgerError, match="offset"):
+        led.statement(cash.id, offset=-1)
+
+
+def test_statement_empty_account(book):
+    led, cash, _revenue = book
+    stmt = led.statement(cash.id)
+    assert stmt.lines == []
+    assert stmt.total == 0
+    assert stmt.opening_balance_minor == 0
+    assert stmt.closing_balance_minor == 0
+    assert stmt.has_more is False
+
+
+def test_statement_shows_reversal_line(book):
+    led, cash, revenue = book
+    entry = _post_sale(led, cash, revenue, 700, "stmt-rev-1")
+    reversal = led.reverse_entry(entry.id, "stmt-rev-2")
+    stmt = led.statement(cash.id)
+    assert [line.running_balance_minor for line in stmt.lines] == [700, 0]
+    assert stmt.lines[0].reversed_by_entry_id == reversal.id
+    assert stmt.lines[1].entry_id == reversal.id
+    assert stmt.lines[1].reverses_entry_id == entry.id
+    assert stmt.closing_balance_minor == 0
+
+
+def _post_entry_api(client, headers, cash, revenue, amount, key):
+    return client.post(
+        "/entries",
+        json={
+            "description": "Sale",
+            "idempotency_key": key,
+            "lines": [
+                {"account_id": cash["id"], "debit_minor": amount},
+                {"account_id": revenue["id"], "credit_minor": amount},
+            ],
+        },
+        headers=headers,
+    )
+
+
+def test_api_statement_pagination_empty_and_isolation(client):
+    alice = _sandbox_headers(client)
+    bob = _sandbox_headers(client)
+    cash = _make_account(client, alice, "Cash", "asset")
+    revenue = _make_account(client, alice, "Sales", "revenue")
+
+    # Empty account: a clean zero statement, not an error.
+    empty = client.get(f"/accounts/{cash['id']}/statement", headers=alice)
+    assert empty.status_code == 200
+    assert empty.json()["lines"] == []
+    assert empty.json()["total"] == 0
+    assert empty.json()["opening_balance_minor"] == 0
+    assert empty.json()["closing_balance_minor"] == 0
+    assert empty.json()["has_more"] is False
+
+    for i, amount in enumerate([1000, 2500, 500], start=1):
+        assert _post_entry_api(client, alice, cash, revenue, amount, f"api-stmt-{i}").status_code == 201
+
+    page1 = client.get(
+        f"/accounts/{cash['id']}/statement", params={"limit": 2}, headers=alice
+    ).json()
+    assert [line["running_balance_minor"] for line in page1["lines"]] == [1000, 3500]
+    assert page1["account"]["id"] == cash["id"]
+    assert page1["account"]["balance_minor"] == 4000
+    assert page1["opening_balance_minor"] == 0
+    assert page1["closing_balance_minor"] == 3500
+    assert page1["total"] == 3
+    assert page1["has_more"] is True
+
+    page2 = client.get(
+        f"/accounts/{cash['id']}/statement",
+        params={"limit": 2, "offset": 2},
+        headers=alice,
+    ).json()
+    assert [line["running_balance_minor"] for line in page2["lines"]] == [4000]
+    assert page2["opening_balance_minor"] == 3500
+    assert page2["closing_balance_minor"] == 4000
+    assert page2["has_more"] is False
+
+    # Per key scoping: Bob gets not found, and no key gets 401.
+    assert client.get(f"/accounts/{cash['id']}/statement", headers=bob).status_code == 404
+    assert client.get(f"/accounts/{cash['id']}/statement").status_code == 401
+    # Bad pagination is rejected at the boundary.
+    bad = client.get(
+        f"/accounts/{cash['id']}/statement", params={"limit": 0}, headers=alice
+    )
+    assert bad.status_code == 422
