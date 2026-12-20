@@ -1,0 +1,22 @@
+# Render blueprint for the Ledger API sandbox.
+# Free plan on purpose: no persistent disk, so LEDGER_DB_PATH stays unset
+# and the ledger runs in memory. State resets on restart or redeploy,
+# which is fine for a sandbox. For durable state, add a persistent disk
+# (paid) mounted at /var/data and set LEDGER_DB_PATH=/var/data/ledger.db.
+# Keep this at one instance: SQLite and the in process rate limiter do
+# not share state across instances.
+services:
+  - type: web
+    name: ledger-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "120"
+      - key: SANDBOX_RATE_LIMIT_PER_MINUTE
+        value: "10"

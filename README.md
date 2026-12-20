@@ -66,6 +66,40 @@ curl -H "X-API-Key: $KEY" \
 .venv/bin/ruff check app tests
 ```
 
+## Deploy on Render
+
+`render.yaml` in the repo root is a Render blueprint: one free Python web
+service, `pip install -r requirements.txt` to build, uvicorn on `$PORT` to
+start, `/health` as the health check. Point Render at the repo and apply
+the blueprint. Keep it at one instance, since SQLite and the in process
+rate limiter do not share state across instances.
+
+The free plan has no persistent disk, so the blueprint leaves
+`LEDGER_DB_PATH` unset and the ledger runs in memory. Keys, accounts, and
+entries reset on restart or redeploy, and a sleeping free instance takes a
+moment to wake. That is fine for a sandbox. For durable state, add a
+persistent disk mounted at `/var/data` and set
+`LEDGER_DB_PATH=/var/data/ledger.db`.
+
+### Sandbox seed
+
+There is no seed data. A fresh deploy starts empty, and each sandbox key
+gets its own isolated books, so seed your own demo data after deploy:
+
+```bash
+BASE=https://your-service.onrender.com
+KEY=$(curl -s -X POST $BASE/sandbox/api-keys | python3 -c "import sys,json;print(json.load(sys.stdin)['api_key'])")
+curl -s -X POST $BASE/accounts -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"name":"Cash","type":"asset","currency":"NGN"}'
+curl -s -X POST $BASE/accounts -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"name":"Sales","type":"revenue","currency":"NGN"}'
+# Post a balanced entry with the two account ids from above, then read
+# GET $BASE/accounts/<cash id>/statement with the same key.
+```
+
+The key is shown once, so store it when you create it. Or skip the shell
+and use the interactive docs at `$BASE/docs`.
+
 ## Design notes
 
 SQLite is deliberate for a single instance demo: no external database to
