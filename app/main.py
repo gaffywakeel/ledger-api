@@ -11,6 +11,7 @@ from time import time
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.ledger import (
@@ -110,6 +111,52 @@ def entry_out(e) -> dict:
         "reversed_by_entry_id": e.reversed_by_entry_id,
         "created_at": e.created_at.isoformat(),
     }
+
+
+LANDING_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="A double-entry ledger API with balanced entries, append-only reversals, idempotency, statements, and derived balances.">
+<title>Ledger API</title>
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif;background:#0b1220;color:#eef2f7}
+main{max-width:760px;margin:0 auto;padding:72px 24px}
+.badge{display:inline-block;color:#7dd3a8;border:1px solid #245c43;padding:6px 10px;border-radius:999px;font-size:13px}
+h1{font-size:56px;line-height:1;margin:22px 0 14px;letter-spacing:-2px}
+p{color:#aeb9c8;font-size:19px;line-height:1.6;max-width:620px}
+.row{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
+a{padding:13px 18px;border-radius:10px;text-decoration:none;font-weight:650}
+.primary{background:#2f6bff;color:white}.ghost{border:1px solid #33415c;color:#eef2f7}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-top:48px}
+.card{background:#111a2c;border:1px solid #22304d;border-radius:14px;padding:18px}
+.card b{display:block;margin-bottom:6px}.card span{color:#93a2b8;font-size:14px;line-height:1.5}
+code{color:#9fc1ff}
+footer{margin-top:44px;color:#718096;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<span class="badge">● Live sandbox</span>
+<h1>Ledger API</h1>
+<p>A double-entry ledger API. Balanced entries only, append-only reversals, idempotency, statements, and derived balances.</p>
+<div class="row"><a class="primary" href="/docs">Open API docs</a><a class="ghost" href="/health">Check health</a><a class="ghost" href="https://github.com/gaffywakeel/ledger-api">GitHub</a></div>
+<div class="grid">
+<div class="card"><b>Balanced only</b><span>Debits must equal credits. Mixed currencies are rejected.</span></div>
+<div class="card"><b>Append-only</b><span>Fix mistakes with reversals. History stays intact.</span></div>
+<div class="card"><b>Safe retries</b><span>Idempotency keys stop duplicate entries.</span></div>
+</div>
+<footer>Free sandbox. Data resets when the instance restarts. Built by Abdulwakeel Abdulgafar.</footer>
+</main>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+def landing_page() -> HTMLResponse:
+    return HTMLResponse(LANDING_PAGE)
 
 
 @app.get("/health")

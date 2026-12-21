@@ -52,6 +52,17 @@ def test_mixed_currency_rejected(book):
         led.post_entry("Fx", [Line(cash.id, debit_minor=100), Line(usd.id, credit_minor=100)], "key-fx-1")
 
 
+def test_root_serves_landing_page():
+    client = TestClient(app)
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "<title>Ledger API</title>" in response.text
+    assert 'href="/docs"' in response.text
+    assert 'href="/health"' in response.text
+    assert "Data resets when the instance restarts" in response.text
+
+
 def test_api_requires_key_and_full_flow():
     client = TestClient(app)
     assert client.get("/trial-balance").status_code == 401
