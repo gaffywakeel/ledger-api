@@ -15,7 +15,8 @@ with reversing entries, and idempotency keys make retries safe.
   with a different entry is a conflict, not a silent duplicate
 - Balances and trial balance derived from entries, never stored counters
 - Account statements with running balances and pagination
-- API keys hashed at rest, shown once, per key rate limiting
+- API keys hashed at rest, shown once, per key rate limiting, with read
+  and write scopes
 - Each API key sees only its own accounts and entries
 - State persists to SQLite when `LEDGER_DB_PATH` is set, so keys, accounts,
   and entries survive restarts
@@ -37,6 +38,37 @@ Environment variables:
 - `LEDGER_DB_PATH`: SQLite file for persistence. Unset means in memory.
 - `RATE_LIMIT_PER_MINUTE`: per API key request limit, default 120.
 - `SANDBOX_RATE_LIMIT_PER_MINUTE`: sandbox key issuance per client, default 10.
+
+## API key scopes
+
+Every key carries scopes. `read` covers the GET routes: accounts, entries,
+balances, statements, and trial balance. `write` covers creating accounts,
+posting entries, and reversing entries. Write implies read, so a key
+granted only `write` is stored and returned with both scopes.
+
+A sandbox key is full access by default, so the plain call with no body
+works exactly as before:
+
+```bash
+curl -X POST http://localhost:8000/sandbox/api-keys
+# {"api_key": "lk_...", "scopes": ["read", "write"], "note": "Shown once. Store it safely."}
+```
+
+Ask for a read only key with an optional body:
+
+```bash
+curl -X POST http://localhost:8000/sandbox/api-keys \
+  -H "Content-Type: application/json" \
+  -d '{"scopes": ["read"]}'
+```
+
+An unknown scope, or an empty list, is rejected with 422. Using a key
+without the scope a route needs returns 403 with the usual error shape,
+for example `{"detail": "API key does not have the 'write' scope"}`.
+Scopes are stored with the hashed key record, and the key hash itself is
+never returned. Keys issued before scopes existed keep full access, so
+nothing already in use breaks. Per key isolation still applies on top of
+scopes: a read only key only sees its own books.
 
 ## Account statements
 
@@ -110,4 +142,4 @@ and Redis.
 
 ## Roadmap
 
-API key scopes, webhooks on entry posting, and a small demo dashboard.
+Webhooks on entry posting and a small demo dashboard.
