@@ -33,6 +33,44 @@ class AccountType(str, Enum):
 # Accounts that grow with a debit. The rest grow with a credit.
 DEBIT_NORMAL = {AccountType.ASSET, AccountType.EXPENSE}
 
+# API key scopes. "read" covers the GET routes, "write" covers creating
+# accounts, posting entries, and reversing them. Write implies read, so a
+# key granted only "write" is stored with both scopes.
+READ_SCOPE = "read"
+WRITE_SCOPE = "write"
+ALL_SCOPES = (READ_SCOPE, WRITE_SCOPE)
+FULL_ACCESS_SCOPES = ALL_SCOPES
+
+
+def normalize_scopes(scopes) -> tuple[str, ...]:
+    """Validate requested scopes and return them in canonical order.
+
+    None means full access, which is the default for new sandbox keys and
+    for keys created before scopes existed. An empty list is rejected so a
+    key is never issued with no access by accident.
+    """
+    if scopes is None:
+        return FULL_ACCESS_SCOPES
+    requested = list(scopes)
+    if not requested:
+        raise LedgerError("scopes must not be empty")
+    unknown = [s for s in requested if s not in ALL_SCOPES]
+    if unknown:
+        raise LedgerError(f"unknown scope: {unknown[0]}")
+    granted = set(requested)
+    if WRITE_SCOPE in granted:
+        granted.add(READ_SCOPE)
+    return tuple(s for s in ALL_SCOPES if s in granted)
+
+
+def _parse_stored_scopes(value: str | None) -> tuple[str, ...]:
+    # Rows written before scopes existed have NULL here and keep the full
+    # access they were issued with, so no existing key breaks.
+    if value is None or not value.strip():
+        return FULL_ACCESS_SCOPES
+    stored = set(value.split())
+    return tuple(s for s in ALL_SCOPES if s in stored)
+
 
 class LedgerError(ValueError):
     pass
@@ -109,6 +147,10 @@ class ApiKey:
     key_hash: str
     created_at: datetime
     revoked: bool = False
+    scopes: tuple[str, ...] = FULL_ACCESS_SCOPES
+
+    def has_scope(self, scope: str) -> bool:
+        return scope in self.scopes
 
 
 def hash_api_key(raw: str) -> str:
@@ -125,7 +167,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
     name TEXT NOT NULL,
     key_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
-    revoked INTEGER NOT NULL DEFAULT 0
+    revoked INTEGER NOT NULL DEFAULT 0,
+    scopes TEXT
 );
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
@@ -174,8 +217,19 @@ class Ledger:
             if str(db_path) != ":memory:":
                 self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.commit()
             self._load()
+
+    def _migrate(self) -> None:
+        assert self._conn is not None
+        columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(api_keys)")
+        }
+        if "scopes" not in columns:
+            # Databases created before scopes: add the column and leave
+            # existing rows NULL, which reads back as full access.
+            self._conn.execute("ALTER TABLE api_keys ADD COLUMN scopes TEXT")
 
     def close(self) -> None:
         if self._conn is not None:
@@ -192,6 +246,7 @@ class Ledger:
                 key_hash=row["key_hash"],
                 created_at=datetime.fromisoformat(row["created_at"]),
                 revoked=bool(row["revoked"]),
+                scopes=_parse_stored_scopes(row["scopes"]),
             )
             self.api_keys[key.key_hash] = key
         for row in self._conn.execute("SELECT * FROM accounts ORDER BY rowid"):
@@ -230,9 +285,17 @@ class Ledger:
             return
         with self._conn:
             self._conn.execute(
-                "INSERT INTO api_keys (id, name, key_hash, created_at, revoked)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (key.id, key.name, key.key_hash, key.created_at.isoformat(), int(key.revoked)),
+                "INSERT INTO api_keys"
+                " (id, name, key_hash, created_at, revoked, scopes)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    key.id,
+                    key.name,
+                    key.key_hash,
+                    key.created_at.isoformat(),
+                    int(key.revoked),
+                    " ".join(key.scopes),
+                ),
             )
 
     def _persist_account(self, account: Account) -> None:
@@ -288,7 +351,8 @@ class Ledger:
                 )
 
     # API keys -----------------------------------------------------------
-    def create_api_key(self, name: str) -> tuple[ApiKey, str]:
+    def create_api_key(self, name: str, scopes=None) -> tuple[ApiKey, str]:
+        granted = normalize_scopes(scopes)
         with self._lock:
             raw = "lk_" + secrets.token_urlsafe(32)
             key = ApiKey(
@@ -296,6 +360,7 @@ class Ledger:
                 name=name,
                 key_hash=hash_api_key(raw),
                 created_at=_now(),
+                scopes=granted,
             )
             self._persist_api_key(key)
             self.api_keys[key.key_hash] = key

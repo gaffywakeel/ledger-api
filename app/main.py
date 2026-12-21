@@ -8,13 +8,15 @@ from __future__ import annotations
 import os
 from collections import defaultdict, deque
 from time import time
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.ledger import (
+    READ_SCOPE,
+    WRITE_SCOPE,
     AccountType,
     ApiKey,
     ConflictError,
@@ -51,6 +53,31 @@ def require_key(x_api_key: str = Header(default="")) -> ApiKey:
     # Bucket by hash so raw keys are never kept in memory as dict keys.
     _check_rate_limit(f"key:{hash_api_key(x_api_key)}", RATE_LIMIT)
     return key
+
+
+def _require_scope(scope: str):
+    def dependency(key: Annotated[ApiKey, Depends(require_key)]) -> ApiKey:
+        if not key.has_scope(scope):
+            raise HTTPException(
+                status_code=403,
+                detail=f"API key does not have the '{scope}' scope",
+            )
+        return key
+
+    return dependency
+
+
+require_read = _require_scope(READ_SCOPE)
+require_write = _require_scope(WRITE_SCOPE)
+
+
+class SandboxKeyIn(BaseModel):
+    # Optional. No body, an empty body, or no scopes all mean full access
+    # (read and write), so existing clients keep working unchanged.
+    # Unknown scopes are rejected with 422 by the Literal type.
+    scopes: list[Literal["read", "write"]] | None = Field(
+        default=None, min_length=1
+    )
 
 
 class AccountIn(BaseModel):
@@ -165,19 +192,29 @@ def health() -> dict:
 
 
 @app.post("/sandbox/api-keys", status_code=201)
-def create_sandbox_key(request: Request) -> dict:
+def create_sandbox_key(request: Request, body: SandboxKeyIn | None = None) -> dict:
     """Demo only. Issues a sandbox key so visitors can try the API.
 
-    Each key gets its own isolated set of accounts and entries.
+    Each key gets its own isolated set of accounts and entries. Send no
+    body for a full access key, or {"scopes": ["read"]} for a read only
+    key. Write implies read.
     """
     client = request.client.host if request.client else "unknown"
     _check_rate_limit(f"sandbox:{client}", SANDBOX_RATE_LIMIT)
-    _key, raw = ledger.create_api_key("sandbox")
-    return {"api_key": raw, "note": "Shown once. Store it safely."}
+    scopes = body.scopes if body is not None else None
+    try:
+        key, raw = ledger.create_api_key("sandbox", scopes=scopes)
+    except LedgerError as exc:
+        raise _raise_for(exc) from None
+    return {
+        "api_key": raw,
+        "scopes": list(key.scopes),
+        "note": "Shown once. Store it safely.",
+    }
 
 
 @app.post("/accounts", status_code=201)
-def create_account(body: AccountIn, key: Annotated[ApiKey, Depends(require_key)]) -> dict:
+def create_account(body: AccountIn, key: Annotated[ApiKey, Depends(require_write)]) -> dict:
     try:
         account = ledger.create_account(
             body.name, body.type, body.currency, owner_key_id=key.id
@@ -188,7 +225,7 @@ def create_account(body: AccountIn, key: Annotated[ApiKey, Depends(require_key)]
 
 
 @app.get("/accounts")
-def list_accounts(key: Annotated[ApiKey, Depends(require_key)]) -> dict:
+def list_accounts(key: Annotated[ApiKey, Depends(require_read)]) -> dict:
     return {
         "accounts": [
             account_out(a, key.id) for a in ledger.list_accounts(key.id)
@@ -197,7 +234,7 @@ def list_accounts(key: Annotated[ApiKey, Depends(require_key)]) -> dict:
 
 
 @app.get("/accounts/{account_id}")
-def get_account(account_id: str, key: Annotated[ApiKey, Depends(require_key)]) -> dict:
+def get_account(account_id: str, key: Annotated[ApiKey, Depends(require_read)]) -> dict:
     try:
         return account_out(ledger.get_account(account_id, key.id), key.id)
     except LedgerError as exc:
@@ -207,7 +244,7 @@ def get_account(account_id: str, key: Annotated[ApiKey, Depends(require_key)]) -
 @app.get("/accounts/{account_id}/statement")
 def get_statement(
     account_id: str,
-    key: Annotated[ApiKey, Depends(require_key)],
+    key: Annotated[ApiKey, Depends(require_read)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict:
@@ -242,7 +279,7 @@ def get_statement(
 
 
 @app.post("/entries", status_code=201)
-def post_entry(body: EntryIn, key: Annotated[ApiKey, Depends(require_key)]) -> dict:
+def post_entry(body: EntryIn, key: Annotated[ApiKey, Depends(require_write)]) -> dict:
     try:
         entry = ledger.post_entry(
             body.description,
@@ -259,12 +296,12 @@ def post_entry(body: EntryIn, key: Annotated[ApiKey, Depends(require_key)]) -> d
 
 
 @app.get("/entries")
-def list_entries(key: Annotated[ApiKey, Depends(require_key)]) -> dict:
+def list_entries(key: Annotated[ApiKey, Depends(require_read)]) -> dict:
     return {"entries": [entry_out(e) for e in ledger.list_entries(key.id)]}
 
 
 @app.get("/entries/{entry_id}")
-def get_entry(entry_id: str, key: Annotated[ApiKey, Depends(require_key)]) -> dict:
+def get_entry(entry_id: str, key: Annotated[ApiKey, Depends(require_read)]) -> dict:
     try:
         return entry_out(ledger.get_entry(entry_id, key.id))
     except LedgerError as exc:
@@ -273,7 +310,7 @@ def get_entry(entry_id: str, key: Annotated[ApiKey, Depends(require_key)]) -> di
 
 @app.post("/entries/{entry_id}/reverse", status_code=201)
 def reverse_entry(
-    entry_id: str, body: ReverseIn, key: Annotated[ApiKey, Depends(require_key)]
+    entry_id: str, body: ReverseIn, key: Annotated[ApiKey, Depends(require_write)]
 ) -> dict:
     try:
         return entry_out(
@@ -284,7 +321,7 @@ def reverse_entry(
 
 
 @app.get("/trial-balance")
-def trial_balance(key: Annotated[ApiKey, Depends(require_key)]) -> dict:
+def trial_balance(key: Annotated[ApiKey, Depends(require_read)]) -> dict:
     return {
         "accounts": [
             account_out(a, key.id) for a in ledger.list_accounts(key.id)

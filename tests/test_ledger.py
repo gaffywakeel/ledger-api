@@ -1,8 +1,18 @@
+import sqlite3
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app import main
-from app.ledger import AccountType, ConflictError, Ledger, LedgerError, Line
+from app.ledger import (
+    AccountType,
+    ConflictError,
+    Ledger,
+    LedgerError,
+    Line,
+    hash_api_key,
+)
 from app.main import app
 
 
@@ -407,3 +417,174 @@ def test_api_statement_pagination_empty_and_isolation(client):
         f"/accounts/{cash['id']}/statement", params={"limit": 0}, headers=alice
     )
     assert bad.status_code == 422
+
+
+def test_default_sandbox_key_has_full_access(client):
+    # No body at all, the way existing clients already call it.
+    issued = client.post("/sandbox/api-keys")
+    assert issued.status_code == 201
+    assert issued.json()["scopes"] == ["read", "write"]
+    assert set(issued.json()) == {"api_key", "scopes", "note"}
+    headers = {"X-API-Key": issued.json()["api_key"]}
+    cash = _make_account(client, headers, "Cash", "asset")
+    assert client.get(f"/accounts/{cash['id']}", headers=headers).status_code == 200
+    assert client.get("/trial-balance", headers=headers).status_code == 200
+
+    # An empty body and an empty object also mean full access.
+    assert client.post("/sandbox/api-keys", json={}).json()["scopes"] == ["read", "write"]
+    assert client.post(
+        "/sandbox/api-keys", json={"scopes": None}
+    ).json()["scopes"] == ["read", "write"]
+
+
+def test_read_only_key_can_read_but_cannot_write(client):
+    alice = _sandbox_headers(client)
+    alice_cash = _make_account(client, alice, "Cash", "asset")
+    alice_revenue = _make_account(client, alice, "Sales", "revenue")
+    entry = _post_entry_api(client, alice, alice_cash, alice_revenue, 1000, "scope-sale-1")
+    assert entry.status_code == 201
+
+    issued = client.post("/sandbox/api-keys", json={"scopes": ["read"]})
+    assert issued.status_code == 201
+    assert issued.json()["scopes"] == ["read"]
+    reader = {"X-API-Key": issued.json()["api_key"]}
+
+    # Seed a book owned by the read only key, the way a real deployment
+    # would issue a read only key against existing data.
+    owner = main.ledger.authenticate(issued.json()["api_key"]).id
+    seeded = main.ledger.create_account(
+        "Cash", AccountType.ASSET, "NGN", owner_key_id=owner
+    )
+
+    # Every read route works.
+    assert client.get("/accounts", headers=reader).status_code == 200
+    assert client.get(f"/accounts/{seeded.id}", headers=reader).status_code == 200
+    statement = client.get(f"/accounts/{seeded.id}/statement", headers=reader)
+    assert statement.status_code == 200
+    assert client.get("/entries", headers=reader).status_code == 200
+    assert client.get("/trial-balance", headers=reader).status_code == 200
+    # Per key isolation is unchanged: Alice's books still read as not found.
+    assert client.get(f"/accounts/{alice_cash['id']}", headers=reader).status_code == 404
+    assert client.get(f"/entries/{entry.json()['id']}", headers=reader).status_code == 404
+
+    # Every write route is 403 with the usual detail shape.
+    for response in [
+        client.post(
+            "/accounts",
+            json={"name": "Cash", "type": "asset", "currency": "NGN"},
+            headers=reader,
+        ),
+        client.post(
+            "/entries",
+            json={
+                "description": "Sale",
+                "idempotency_key": "scope-write-1",
+                "lines": [
+                    {"account_id": seeded.id, "debit_minor": 100},
+                    {"account_id": seeded.id, "credit_minor": 100},
+                ],
+            },
+            headers=reader,
+        ),
+        client.post(
+            f"/entries/{entry.json()['id']}/reverse",
+            json={"idempotency_key": "scope-write-2"},
+            headers=reader,
+        ),
+    ]:
+        assert response.status_code == 403
+        assert response.json() == {
+            "detail": "API key does not have the 'write' scope"
+        }
+
+
+def test_write_scope_implies_read(client):
+    issued = client.post("/sandbox/api-keys", json={"scopes": ["write"]})
+    assert issued.status_code == 201
+    # Write implies read, and the stored scopes say so plainly.
+    assert issued.json()["scopes"] == ["read", "write"]
+    headers = {"X-API-Key": issued.json()["api_key"]}
+    cash = _make_account(client, headers, "Cash", "asset")
+    assert client.get(f"/accounts/{cash['id']}", headers=headers).status_code == 200
+
+    explicit = client.post(
+        "/sandbox/api-keys", json={"scopes": ["write", "read", "read"]}
+    )
+    assert explicit.json()["scopes"] == ["read", "write"]
+
+
+def test_unknown_or_empty_scope_rejected(client):
+    for body in [
+        {"scopes": ["admin"]},
+        {"scopes": ["read", "admin"]},
+        {"scopes": []},
+        {"scopes": "read"},
+    ]:
+        assert client.post("/sandbox/api-keys", json=body).status_code == 422
+
+    led = Ledger()
+    with pytest.raises(LedgerError, match="unknown scope"):
+        led.create_api_key("sandbox", scopes=["admin"])
+    with pytest.raises(LedgerError, match="must not be empty"):
+        led.create_api_key("sandbox", scopes=[])
+
+
+def test_scopes_survive_restart(tmp_path):
+    db = tmp_path / "ledger.db"
+    led = Ledger(db)
+    _key, raw_read = led.create_api_key("sandbox", scopes=["read"])
+    _key, raw_full = led.create_api_key("sandbox")
+    led.close()
+
+    reopened = Ledger(db)
+    read_key = reopened.authenticate(raw_read)
+    assert read_key.scopes == ("read",)
+    assert read_key.has_scope("read")
+    assert not read_key.has_scope("write")
+    assert reopened.authenticate(raw_full).scopes == ("read", "write")
+    reopened.close()
+
+
+def test_legacy_key_without_scopes_keeps_full_access(tmp_path, monkeypatch):
+    # A database written before scopes existed: no scopes column at all.
+    db = tmp_path / "legacy.db"
+    raw = "lk_legacy-key-for-test"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE api_keys ("
+        " id TEXT PRIMARY KEY,"
+        " name TEXT NOT NULL,"
+        " key_hash TEXT NOT NULL UNIQUE,"
+        " created_at TEXT NOT NULL,"
+        " revoked INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "INSERT INTO api_keys (id, name, key_hash, created_at, revoked)"
+        " VALUES (?, ?, ?, ?, 0)",
+        ("legacy-key-id", "sandbox", hash_api_key(raw), datetime.now(UTC).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+
+    led = Ledger(db)
+    legacy = led.authenticate(raw)
+    assert legacy.scopes == ("read", "write")
+    led.close()
+
+    # Opening again after the migration still reads as full access, and
+    # the key can still write and read through the API.
+    reopened = Ledger(db)
+    assert reopened.authenticate(raw).scopes == ("read", "write")
+    monkeypatch.setattr(main, "ledger", reopened)
+    main._hits.clear()
+    try:
+        client = TestClient(app)
+        headers = {"X-API-Key": raw}
+        cash = _make_account(client, headers, "Cash", "asset")
+        revenue = _make_account(client, headers, "Sales", "revenue")
+        posted = _post_entry_api(client, headers, cash, revenue, 500, "legacy-sale-1")
+        assert posted.status_code == 201
+        assert client.get("/trial-balance", headers=headers).status_code == 200
+    finally:
+        main._hits.clear()
+        reopened.close()
