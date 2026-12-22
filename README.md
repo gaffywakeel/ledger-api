@@ -15,6 +15,7 @@ with reversing entries, and idempotency keys make retries safe.
   with a different entry is a conflict, not a silent duplicate
 - Balances and trial balance derived from entries, never stored counters
 - Account statements with running balances and pagination
+- Paginated account and entry lists, oldest first
 - API keys hashed at rest, shown once, per key rate limiting, with read
   and write scopes
 - Each API key sees only its own accounts and entries
@@ -69,6 +70,40 @@ Scopes are stored with the hashed key record, and the key hash itself is
 never returned. Keys issued before scopes existed keep full access, so
 nothing already in use breaks. Per key isolation still applies on top of
 scopes: a read only key only sees its own books.
+
+## Listing accounts and entries
+
+`GET /accounts` and `GET /entries` return one page at a time, oldest
+first: accounts in creation order, entries in posting order. The order
+is stable, so paging through with a fixed `limit` never repeats or
+skips an item. The list itself stays under the same `accounts` or
+`entries` key as before, with page details alongside it:
+
+```json
+{
+  "accounts": [{"id": "...", "name": "Cash", "type": "asset",
+                "currency": "NGN", "balance_minor": 0,
+                "created_at": "2026-12-22T10:00:00+00:00"}],
+  "total": 5,
+  "limit": 2,
+  "offset": 0,
+  "has_more": true
+}
+```
+
+`total` counts everything the key owns, not just the page, and
+`has_more` says whether another page follows. Pagination is `limit`
+(default 50, min 1, max 200) and `offset` (default 0, min 0), the same
+as statements. Out of range values are rejected with 422. Calling
+without parameters returns the first 50, so small books read exactly
+as before apart from the extra page fields. A page past the end, or a
+key with no books yet, returns an empty list with `total` as counted
+and `has_more` false, not an error. Both lists need the `read` scope
+and only ever count and return the calling key's own books.
+
+```bash
+curl -H "X-API-Key: $KEY" "http://localhost:8000/entries?limit=2&offset=2"
+```
 
 ## Account statements
 
