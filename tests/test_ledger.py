@@ -197,8 +197,20 @@ def test_api_keys_cannot_see_each_others_books(client):
 
     assert client.get(f"/accounts/{cash['id']}", headers=bob).status_code == 404
     assert client.get(f"/entries/{entry['id']}", headers=bob).status_code == 404
-    assert client.get("/accounts", headers=bob).json() == {"accounts": []}
-    assert client.get("/entries", headers=bob).json() == {"entries": []}
+    assert client.get("/accounts", headers=bob).json() == {
+        "accounts": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
+    assert client.get("/entries", headers=bob).json() == {
+        "entries": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
     assert client.get("/trial-balance", headers=bob).json() == {"accounts": []}
     # Bob cannot post into Alice's accounts either.
     stolen = client.post(
@@ -588,3 +600,221 @@ def test_legacy_key_without_scopes_keeps_full_access(tmp_path, monkeypatch):
     finally:
         main._hits.clear()
         reopened.close()
+
+
+def test_api_accounts_pagination_pages_without_overlap_or_gaps(client):
+    headers = _sandbox_headers(client)
+    created = [
+        _make_account(client, headers, f"Account {i}", "asset")["id"]
+        for i in range(5)
+    ]
+
+    # No params keeps the old call working: first page, default limit 50.
+    default = client.get("/accounts", headers=headers).json()
+    assert [a["id"] for a in default["accounts"]] == created
+    assert default["total"] == 5
+    assert default["limit"] == 50
+    assert default["offset"] == 0
+    assert default["has_more"] is False
+
+    pages = [
+        client.get(
+            "/accounts", params={"limit": 2, "offset": offset}, headers=headers
+        ).json()
+        for offset in (0, 2, 4)
+    ]
+    paged_ids = [a["id"] for page in pages for a in page["accounts"]]
+    # Oldest first, in creation order, with no overlap and no gaps.
+    assert paged_ids == created
+    assert [len(page["accounts"]) for page in pages] == [2, 2, 1]
+    assert [page["total"] for page in pages] == [5, 5, 5]
+    assert [page["limit"] for page in pages] == [2, 2, 2]
+    assert [page["offset"] for page in pages] == [0, 2, 4]
+    assert [page["has_more"] for page in pages] == [True, True, False]
+
+    # A page past the end is empty, not an error, and total still counts all.
+    past_end = client.get(
+        "/accounts", params={"limit": 2, "offset": 99}, headers=headers
+    ).json()
+    assert past_end["accounts"] == []
+    assert past_end["total"] == 5
+    assert past_end["has_more"] is False
+
+
+def test_api_entries_pagination_pages_without_overlap_or_gaps(client):
+    headers = _sandbox_headers(client)
+    cash = _make_account(client, headers, "Cash", "asset")
+    revenue = _make_account(client, headers, "Sales", "revenue")
+    posted = []
+    for i in range(5):
+        response = _post_entry_api(
+            client, headers, cash, revenue, 100 * (i + 1), f"page-entry-{i}"
+        )
+        assert response.status_code == 201
+        posted.append(response.json()["id"])
+
+    default = client.get("/entries", headers=headers).json()
+    assert [e["id"] for e in default["entries"]] == posted
+    assert default["total"] == 5
+    assert default["limit"] == 50
+    assert default["offset"] == 0
+    assert default["has_more"] is False
+
+    pages = [
+        client.get(
+            "/entries", params={"limit": 2, "offset": offset}, headers=headers
+        ).json()
+        for offset in (0, 2, 4)
+    ]
+    paged_ids = [e["id"] for page in pages for e in page["entries"]]
+    # Oldest first, in posting order, with no overlap and no gaps.
+    assert paged_ids == posted
+    assert [len(page["entries"]) for page in pages] == [2, 2, 1]
+    assert [page["total"] for page in pages] == [5, 5, 5]
+    assert [page["has_more"] for page in pages] == [True, True, False]
+
+    past_end = client.get(
+        "/entries", params={"limit": 2, "offset": 99}, headers=headers
+    ).json()
+    assert past_end["entries"] == []
+    assert past_end["total"] == 5
+    assert past_end["has_more"] is False
+
+
+def test_api_list_pagination_rejects_out_of_range_params(client):
+    headers = _sandbox_headers(client)
+    _make_account(client, headers, "Cash", "asset")
+    for path in ("/accounts", "/entries"):
+        for params in (
+            {"limit": 0},
+            {"limit": 201},
+            {"limit": -1},
+            {"offset": -1},
+            {"limit": "abc"},
+            {"offset": "abc"},
+        ):
+            response = client.get(path, params=params, headers=headers)
+            assert response.status_code == 422, (path, params)
+        # The bounds themselves are fine.
+        assert (
+            client.get(path, params={"limit": 1}, headers=headers).status_code
+            == 200
+        )
+        assert (
+            client.get(path, params={"limit": 200}, headers=headers).status_code
+            == 200
+        )
+
+
+def test_api_list_pagination_keeps_per_key_isolation(client):
+    alice = _sandbox_headers(client)
+    bob = _sandbox_headers(client)
+    cash = _make_account(client, alice, "Cash", "asset")
+    revenue = _make_account(client, alice, "Sales", "revenue")
+    assert (
+        _post_entry_api(client, alice, cash, revenue, 1000, "iso-page-1").status_code
+        == 201
+    )
+
+    # Bob paging his own empty books sees nothing, and total does not
+    # leak how much Alice has.
+    accounts = client.get(
+        "/accounts", params={"limit": 1, "offset": 0}, headers=bob
+    ).json()
+    assert accounts == {
+        "accounts": [],
+        "total": 0,
+        "limit": 1,
+        "offset": 0,
+        "has_more": False,
+    }
+    entries = client.get(
+        "/entries", params={"limit": 1, "offset": 0}, headers=bob
+    ).json()
+    assert entries == {
+        "entries": [],
+        "total": 0,
+        "limit": 1,
+        "offset": 0,
+        "has_more": False,
+    }
+    # Alice's total counts only her own books too.
+    assert client.get("/accounts", headers=alice).json()["total"] == 2
+    assert client.get("/entries", headers=alice).json()["total"] == 1
+
+
+def test_read_only_key_can_page_accounts_and_entries(client):
+    issued = client.post("/sandbox/api-keys", json={"scopes": ["read"]})
+    assert issued.status_code == 201
+    reader = {"X-API-Key": issued.json()["api_key"]}
+
+    # Seed books owned by the read only key, like the scope test above.
+    owner = main.ledger.authenticate(issued.json()["api_key"]).id
+    cash = main.ledger.create_account(
+        "Cash", AccountType.ASSET, "NGN", owner_key_id=owner
+    )
+    revenue = main.ledger.create_account(
+        "Sales", AccountType.REVENUE, "NGN", owner_key_id=owner
+    )
+    for i in range(3):
+        main.ledger.post_entry(
+            "Sale",
+            [Line(cash.id, debit_minor=100), Line(revenue.id, credit_minor=100)],
+            f"reader-page-{i}",
+            owner_key_id=owner,
+        )
+
+    accounts_page1 = client.get(
+        "/accounts", params={"limit": 1, "offset": 0}, headers=reader
+    )
+    assert accounts_page1.status_code == 200
+    assert [a["id"] for a in accounts_page1.json()["accounts"]] == [cash.id]
+    assert accounts_page1.json()["total"] == 2
+    assert accounts_page1.json()["has_more"] is True
+    accounts_page2 = client.get(
+        "/accounts", params={"limit": 1, "offset": 1}, headers=reader
+    ).json()
+    assert [a["id"] for a in accounts_page2["accounts"]] == [revenue.id]
+    assert accounts_page2["has_more"] is False
+
+    entries_page1 = client.get(
+        "/entries", params={"limit": 2, "offset": 0}, headers=reader
+    )
+    assert entries_page1.status_code == 200
+    assert len(entries_page1.json()["entries"]) == 2
+    assert entries_page1.json()["total"] == 3
+    assert entries_page1.json()["has_more"] is True
+    entries_page2 = client.get(
+        "/entries", params={"limit": 2, "offset": 2}, headers=reader
+    ).json()
+    assert len(entries_page2["entries"]) == 1
+    assert entries_page2["has_more"] is False
+
+
+def test_api_list_pagination_empty_books_return_empty_page(client):
+    headers = _sandbox_headers(client)
+    assert client.get("/accounts", headers=headers).json() == {
+        "accounts": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
+    assert client.get("/entries", headers=headers).json() == {
+        "entries": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
+    # Explicit paging on empty books is the same clean empty page.
+    paged = client.get(
+        "/accounts", params={"limit": 10, "offset": 5}, headers=headers
+    ).json()
+    assert paged == {
+        "accounts": [],
+        "total": 0,
+        "limit": 10,
+        "offset": 5,
+        "has_more": False,
+    }

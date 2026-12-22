@@ -141,6 +141,20 @@ class Statement:
 
 
 @dataclass
+class Page:
+    """One page of a list, with the total across all pages."""
+
+    items: list
+    total: int
+    limit: int
+    offset: int
+
+    @property
+    def has_more(self) -> bool:
+        return self.offset + len(self.items) < self.total
+
+
+@dataclass
 class ApiKey:
     id: str
     name: str
@@ -413,11 +427,36 @@ class Ledger:
         return account
 
     def list_accounts(self, owner_key_id: str | None = None) -> list[Account]:
+        # Insertion order is creation order (loaded by rowid after a
+        # restart), so list ordering is stable oldest first even when
+        # created_at timestamps tie.
         return [
             a
             for a in self.accounts.values()
             if owner_key_id is None or a.owner_key_id == owner_key_id
         ]
+
+    @staticmethod
+    def _page(items: list, limit: int, offset: int) -> Page:
+        if limit < 1:
+            raise LedgerError("limit must be at least 1")
+        if offset < 0:
+            raise LedgerError("offset must not be negative")
+        return Page(
+            items=items[offset : offset + limit],
+            total=len(items),
+            limit=limit,
+            offset=offset,
+        )
+
+    def list_accounts_page(
+        self,
+        owner_key_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Page:
+        """One page of accounts, oldest first, scoped to the owner."""
+        return self._page(self.list_accounts(owner_key_id), limit, offset)
 
     # Entries ------------------------------------------------------------
     def post_entry(
@@ -500,11 +539,21 @@ class Ledger:
         return entry
 
     def list_entries(self, owner_key_id: str | None = None) -> list[JournalEntry]:
+        # Insertion order is posting order, like accounts above.
         return [
             e
             for e in self.entries.values()
             if owner_key_id is None or e.owner_key_id == owner_key_id
         ]
+
+    def list_entries_page(
+        self,
+        owner_key_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Page:
+        """One page of entries, oldest first, scoped to the owner."""
+        return self._page(self.list_entries(owner_key_id), limit, offset)
 
     def reverse_entry(
         self,

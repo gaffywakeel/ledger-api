@@ -225,11 +225,18 @@ def create_account(body: AccountIn, key: Annotated[ApiKey, Depends(require_write
 
 
 @app.get("/accounts")
-def list_accounts(key: Annotated[ApiKey, Depends(require_read)]) -> dict:
+def list_accounts(
+    key: Annotated[ApiKey, Depends(require_read)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    page = ledger.list_accounts_page(key.id, limit=limit, offset=offset)
     return {
-        "accounts": [
-            account_out(a, key.id) for a in ledger.list_accounts(key.id)
-        ]
+        "accounts": [account_out(a, key.id) for a in page.items],
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "has_more": page.has_more,
     }
 
 
@@ -296,8 +303,19 @@ def post_entry(body: EntryIn, key: Annotated[ApiKey, Depends(require_write)]) ->
 
 
 @app.get("/entries")
-def list_entries(key: Annotated[ApiKey, Depends(require_read)]) -> dict:
-    return {"entries": [entry_out(e) for e in ledger.list_entries(key.id)]}
+def list_entries(
+    key: Annotated[ApiKey, Depends(require_read)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    page = ledger.list_entries_page(key.id, limit=limit, offset=offset)
+    return {
+        "entries": [entry_out(e) for e in page.items],
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "has_more": page.has_more,
+    }
 
 
 @app.get("/entries/{entry_id}")
