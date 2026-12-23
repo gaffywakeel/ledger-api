@@ -13,7 +13,8 @@ with reversing entries, and idempotency keys make retries safe.
 - Append only history with reversals, never edits or deletes
 - Idempotent posting, safe to retry after a network failure. Reusing a key
   with a different entry is a conflict, not a silent duplicate
-- Balances and trial balance derived from entries, never stored counters
+- Balances and trial balance derived from entries, never stored counters,
+  with per currency debit and credit totals
 - Account statements with running balances and pagination
 - Paginated account and entry lists, oldest first
 - API keys hashed at rest, shown once, per key rate limiting, with read
@@ -124,6 +125,17 @@ another key's account reads as not found.
 curl -H "X-API-Key: $KEY" \
   "http://localhost:8000/accounts/$ACCOUNT_ID/statement?limit=2&offset=0"
 ```
+
+## Trial balance
+
+`GET /trial-balance` returns every account with its balance under
+`accounts`, as before, plus `totals`: one row per currency with
+`total_debit_minor`, `total_credit_minor`, and `balanced`. A positive
+balance counts on the side its account type grows with. A negative,
+abnormal balance counts on the opposite side, the way a trial balance
+is drawn up. Currencies are never mixed into one total, and a key only
+ever sees its own books. Empty books return empty `accounts` and
+`totals` lists.
 
 ## Tests
 
