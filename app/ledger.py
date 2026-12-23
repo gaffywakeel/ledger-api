@@ -155,6 +155,19 @@ class Page:
 
 
 @dataclass
+class TrialBalanceTotals:
+    """Debit and credit balance totals for one currency."""
+
+    currency: str
+    total_debit_minor: int
+    total_credit_minor: int
+
+    @property
+    def balanced(self) -> bool:
+        return self.total_debit_minor == self.total_credit_minor
+
+
+@dataclass
 class ApiKey:
     id: str
     name: str
@@ -688,3 +701,32 @@ class Ledger:
             a.id: self.balance_minor(a.id, owner_key_id)
             for a in self.list_accounts(owner_key_id)
         }
+
+    def trial_balance_totals(
+        self, owner_key_id: str | None = None
+    ) -> list[TrialBalanceTotals]:
+        """Per currency debit and credit totals, sorted by currency.
+
+        A positive balance counts on the side the account type grows
+        with. A negative, abnormal balance counts its absolute value
+        on the opposite side, the way a trial balance is drawn up.
+        Currencies are never mixed. A currency with accounts but no
+        entries still appears, with zero totals.
+        """
+        totals: dict[str, list[int]] = {}
+        for account in self.list_accounts(owner_key_id):
+            sides = totals.setdefault(account.currency, [0, 0])
+            balance = self.balance_minor(account.id, owner_key_id)
+            debit_normal = account.type in DEBIT_NORMAL
+            if balance >= 0:
+                sides[0 if debit_normal else 1] += balance
+            else:
+                sides[1 if debit_normal else 0] += -balance
+        return [
+            TrialBalanceTotals(
+                currency=currency,
+                total_debit_minor=sides[0],
+                total_credit_minor=sides[1],
+            )
+            for currency, sides in sorted(totals.items())
+        ]

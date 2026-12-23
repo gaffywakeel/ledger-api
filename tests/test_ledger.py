@@ -211,7 +211,10 @@ def test_api_keys_cannot_see_each_others_books(client):
         "offset": 0,
         "has_more": False,
     }
-    assert client.get("/trial-balance", headers=bob).json() == {"accounts": []}
+    assert client.get("/trial-balance", headers=bob).json() == {
+        "accounts": [],
+        "totals": [],
+    }
     # Bob cannot post into Alice's accounts either.
     stolen = client.post(
         "/entries",
@@ -817,4 +820,72 @@ def test_api_list_pagination_empty_books_return_empty_page(client):
         "limit": 10,
         "offset": 5,
         "has_more": False,
+    }
+
+
+def test_trial_balance_totals_balance_per_currency(book):
+    led, cash, revenue = book
+    led.post_entry("Sale", [Line(cash.id, debit_minor=5000), Line(revenue.id, credit_minor=5000)], "key-tb-1")
+    usd_cash = led.create_account("USD Cash", AccountType.ASSET, "USD")
+    usd_rev = led.create_account("USD Sales", AccountType.REVENUE, "USD")
+    led.post_entry("USD sale", [Line(usd_cash.id, debit_minor=700), Line(usd_rev.id, credit_minor=700)], "key-tb-2")
+    totals = led.trial_balance_totals()
+    assert [(t.currency, t.total_debit_minor, t.total_credit_minor, t.balanced) for t in totals] == [
+        ("NGN", 5000, 5000, True),
+        ("USD", 700, 700, True),
+    ]
+
+
+def test_trial_balance_abnormal_balance_flips_side(book):
+    led, cash, _revenue = book
+    # Spend from an empty cash account: cash goes abnormal (negative),
+    # so it counts on the credit side of the trial balance.
+    rent = led.create_account("Rent", AccountType.EXPENSE, "NGN")
+    led.post_entry("Rent", [Line(rent.id, debit_minor=3000), Line(cash.id, credit_minor=3000)], "key-tb-3")
+    assert led.balance_minor(cash.id) == -3000
+    (totals,) = led.trial_balance_totals()
+    assert totals.total_debit_minor == 3000
+    assert totals.total_credit_minor == 3000
+    assert totals.balanced is True
+
+
+def test_trial_balance_totals_empty_and_zero_books():
+    led = Ledger()
+    assert led.trial_balance_totals() == []
+    led.create_account("Cash", AccountType.ASSET, "NGN")
+    (totals,) = led.trial_balance_totals()
+    assert (totals.currency, totals.total_debit_minor, totals.total_credit_minor) == ("NGN", 0, 0)
+    assert totals.balanced is True
+
+
+def test_api_trial_balance_totals_and_isolation(client):
+    alice = _sandbox_headers(client)
+    bob = _sandbox_headers(client)
+    cash = _make_account(client, alice, "Cash", "asset")
+    revenue = _make_account(client, alice, "Sales", "revenue")
+    client.post(
+        "/entries",
+        json={
+            "description": "Sale",
+            "idempotency_key": "tb-sale-0001",
+            "lines": [
+                {"account_id": cash["id"], "debit_minor": 2500},
+                {"account_id": revenue["id"], "credit_minor": 2500},
+            ],
+        },
+        headers=alice,
+    )
+    body = client.get("/trial-balance", headers=alice).json()
+    assert len(body["accounts"]) == 2
+    assert body["totals"] == [
+        {
+            "currency": "NGN",
+            "total_debit_minor": 2500,
+            "total_credit_minor": 2500,
+            "balanced": True,
+        }
+    ]
+    assert client.get("/trial-balance", headers=bob).json() == {
+        "accounts": [],
+        "totals": [],
     }

@@ -343,5 +343,14 @@ def trial_balance(key: Annotated[ApiKey, Depends(require_read)]) -> dict:
     return {
         "accounts": [
             account_out(a, key.id) for a in ledger.list_accounts(key.id)
-        ]
+        ],
+        "totals": [
+            {
+                "currency": t.currency,
+                "total_debit_minor": t.total_debit_minor,
+                "total_credit_minor": t.total_credit_minor,
+                "balanced": t.balanced,
+            }
+            for t in ledger.trial_balance_totals(key.id)
+        ],
     }
