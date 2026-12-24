@@ -169,10 +169,10 @@ def _sandbox_headers(client):
     return {"X-API-Key": key}
 
 
-def _make_account(client, headers, name, type_):
+def _make_account(client, headers, name, type_, currency="NGN"):
     return client.post(
         "/accounts",
-        json={"name": name, "type": type_, "currency": "NGN"},
+        json={"name": name, "type": type_, "currency": currency},
         headers=headers,
     ).json()
 
@@ -889,3 +889,243 @@ def test_api_trial_balance_totals_and_isolation(client):
         "accounts": [],
         "totals": [],
     }
+
+
+def _filter_book(client, headers):
+    """A mixed book: two NGN assets, one USD asset, NGN and USD revenue."""
+    return {
+        "cash": _make_account(client, headers, "Cash", "asset", "NGN"),
+        "bank": _make_account(client, headers, "Bank", "asset", "NGN"),
+        "usd_cash": _make_account(client, headers, "USD Cash", "asset", "USD"),
+        "sales": _make_account(client, headers, "Sales", "revenue", "NGN"),
+        "usd_sales": _make_account(client, headers, "USD Sales", "revenue", "USD"),
+    }
+
+
+def test_api_accounts_filter_by_type(client):
+    headers = _sandbox_headers(client)
+    book = _filter_book(client, headers)
+
+    body = client.get("/accounts", params={"type": "asset"}, headers=headers).json()
+    assert [a["id"] for a in body["accounts"]] == [
+        book["cash"]["id"],
+        book["bank"]["id"],
+        book["usd_cash"]["id"],
+    ]
+    assert all(a["type"] == "asset" for a in body["accounts"])
+    assert body["total"] == 3
+    assert body["limit"] == 50
+    assert body["offset"] == 0
+    assert body["has_more"] is False
+
+    revenue = client.get(
+        "/accounts", params={"type": "revenue"}, headers=headers
+    ).json()
+    assert [a["id"] for a in revenue["accounts"]] == [
+        book["sales"]["id"],
+        book["usd_sales"]["id"],
+    ]
+    assert revenue["total"] == 2
+
+    # No filter still returns everything, in the same shape as before.
+    everything = client.get("/accounts", headers=headers).json()
+    assert everything["total"] == 5
+    assert set(everything) == {"accounts", "total", "limit", "offset", "has_more"}
+
+
+def test_api_accounts_filter_by_currency(client):
+    headers = _sandbox_headers(client)
+    book = _filter_book(client, headers)
+
+    body = client.get("/accounts", params={"currency": "USD"}, headers=headers).json()
+    assert [a["id"] for a in body["accounts"]] == [
+        book["usd_cash"]["id"],
+        book["usd_sales"]["id"],
+    ]
+    assert all(a["currency"] == "USD" for a in body["accounts"])
+    assert body["total"] == 2
+    assert body["has_more"] is False
+
+    # Currency codes are stored uppercase, so a lowercase filter matches
+    # the same accounts instead of reading as no match.
+    lower = client.get(
+        "/accounts", params={"currency": "usd"}, headers=headers
+    ).json()
+    assert [a["id"] for a in lower["accounts"]] == [
+        book["usd_cash"]["id"],
+        book["usd_sales"]["id"],
+    ]
+    assert lower["total"] == 2
+
+
+def test_api_accounts_filter_by_type_and_currency(client):
+    headers = _sandbox_headers(client)
+    book = _filter_book(client, headers)
+
+    body = client.get(
+        "/accounts",
+        params={"type": "asset", "currency": "NGN"},
+        headers=headers,
+    ).json()
+    assert [a["id"] for a in body["accounts"]] == [
+        book["cash"]["id"],
+        book["bank"]["id"],
+    ]
+    assert body["total"] == 2
+
+    single = client.get(
+        "/accounts",
+        params={"type": "revenue", "currency": "USD"},
+        headers=headers,
+    ).json()
+    assert [a["id"] for a in single["accounts"]] == [book["usd_sales"]["id"]]
+    assert single["total"] == 1
+
+
+def test_api_accounts_filter_with_no_match_returns_empty_page(client):
+    headers = _sandbox_headers(client)
+    _filter_book(client, headers)
+
+    for params in (
+        {"type": "liability"},
+        {"currency": "EUR"},
+        {"type": "asset", "currency": "EUR"},
+        {"type": "equity", "currency": "NGN"},
+    ):
+        response = client.get("/accounts", params=params, headers=headers)
+        assert response.status_code == 200, params
+        assert response.json() == {
+            "accounts": [],
+            "total": 0,
+            "limit": 50,
+            "offset": 0,
+            "has_more": False,
+        }
+
+
+def test_api_accounts_filter_applies_before_pagination(client):
+    headers = _sandbox_headers(client)
+    book = _filter_book(client, headers)
+    # A fourth asset so the filtered set spans more than one page of 2.
+    savings = _make_account(client, headers, "Savings", "asset", "USD")
+    asset_ids = [
+        book["cash"]["id"],
+        book["bank"]["id"],
+        book["usd_cash"]["id"],
+        savings["id"],
+    ]
+
+    pages = [
+        client.get(
+            "/accounts",
+            params={"type": "asset", "limit": 2, "offset": offset},
+            headers=headers,
+        ).json()
+        for offset in (0, 2, 4)
+    ]
+    # Total and has_more describe the 4 filtered assets, not all 6
+    # accounts, and the pages cover the filtered set with no gaps.
+    assert [a["id"] for page in pages for a in page["accounts"]] == asset_ids
+    assert [len(page["accounts"]) for page in pages] == [2, 2, 0]
+    assert [page["total"] for page in pages] == [4, 4, 4]
+    assert [page["has_more"] for page in pages] == [True, False, False]
+
+    # Same for a currency filter: 3 USD accounts over pages of 2.
+    usd_page1 = client.get(
+        "/accounts",
+        params={"currency": "USD", "limit": 2, "offset": 0},
+        headers=headers,
+    ).json()
+    usd_page2 = client.get(
+        "/accounts",
+        params={"currency": "USD", "limit": 2, "offset": 2},
+        headers=headers,
+    ).json()
+    assert usd_page1["total"] == 3
+    assert usd_page1["has_more"] is True
+    assert [a["id"] for a in usd_page2["accounts"]] == [savings["id"]]
+    assert usd_page2["total"] == 3
+    assert usd_page2["has_more"] is False
+
+
+def test_api_accounts_filter_keeps_isolation_and_read_scope(client):
+    alice = _sandbox_headers(client)
+    bob = _sandbox_headers(client)
+    _filter_book(client, alice)
+
+    # Bob filtering his own empty books sees nothing, and the filtered
+    # total does not leak how many matching accounts Alice has.
+    for params in ({"type": "asset"}, {"currency": "NGN"}, {"type": "asset", "currency": "USD"}):
+        body = client.get("/accounts", params=params, headers=bob).json()
+        assert body == {
+            "accounts": [],
+            "total": 0,
+            "limit": 50,
+            "offset": 0,
+            "has_more": False,
+        }, params
+
+    # A read only key can filter its own books, like any other read.
+    issued = client.post("/sandbox/api-keys", json={"scopes": ["read"]})
+    assert issued.status_code == 201
+    reader = {"X-API-Key": issued.json()["api_key"]}
+    owner = main.ledger.authenticate(issued.json()["api_key"]).id
+    seeded_cash = main.ledger.create_account(
+        "Cash", AccountType.ASSET, "NGN", owner_key_id=owner
+    )
+    main.ledger.create_account(
+        "Sales", AccountType.REVENUE, "NGN", owner_key_id=owner
+    )
+    body = client.get(
+        "/accounts", params={"type": "asset"}, headers=reader
+    )
+    assert body.status_code == 200
+    assert [a["id"] for a in body.json()["accounts"]] == [seeded_cash.id]
+    assert body.json()["total"] == 1
+    # Filtering does not widen what the read only key can see.
+    assert client.get(
+        "/accounts", params={"currency": "USD"}, headers=reader
+    ).json()["total"] == 0
+
+    # No key is still 401, filtered or not.
+    assert client.get("/accounts", params={"type": "asset"}).status_code == 401
+
+
+def test_api_accounts_filter_rejects_invalid_values(client):
+    headers = _sandbox_headers(client)
+    _filter_book(client, headers)
+
+    for params in (
+        {"type": "bogus"},
+        {"type": "ASSET"},
+        {"type": ""},
+        {"currency": "NG"},
+        {"currency": "NGNX"},
+        {"currency": "N1N"},
+        {"currency": "123"},
+        {"currency": ""},
+        {"type": "asset", "currency": "NG"},
+        {"type": "bogus", "currency": "NGN"},
+    ):
+        response = client.get("/accounts", params=params, headers=headers)
+        assert response.status_code == 422, params
+
+    # Every real type and a well formed currency are accepted.
+    for type_ in ("asset", "liability", "equity", "revenue", "expense"):
+        response = client.get(
+            "/accounts", params={"type": type_}, headers=headers
+        )
+        assert response.status_code == 200, type_
+    assert (
+        client.get(
+            "/accounts", params={"currency": "NGN"}, headers=headers
+        ).status_code
+        == 200
+    )
+
+    # The core rejects a malformed currency the same way.
+    led = Ledger()
+    with pytest.raises(LedgerError, match="3 letter"):
+        led.list_accounts_page(currency="NG")
+    with pytest.raises(LedgerError, match="3 letter"):
+        led.list_accounts(currency="N1N")

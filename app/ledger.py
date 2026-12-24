@@ -188,6 +188,19 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def normalize_currency(currency: str) -> str:
+    """Return the stored form of a currency code, or raise.
+
+    The one rule for currency codes everywhere: three letters, stored
+    uppercase. Account creation and account list filtering share it, so
+    a code that cannot be created cannot be filtered by either.
+    """
+    normalized = currency.strip().upper()
+    if len(normalized) != 3 or not normalized.isalpha():
+        raise LedgerError("currency must be a 3 letter code")
+    return normalized
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY,
@@ -413,9 +426,7 @@ class Ledger:
         with self._lock:
             if not name.strip():
                 raise LedgerError("account name must not be empty")
-            currency = currency.strip().upper()
-            if len(currency) != 3 or not currency.isalpha():
-                raise LedgerError("currency must be a 3 letter code")
+            currency = normalize_currency(currency)
             account = Account(
                 id=str(uuid.uuid4()),
                 name=name.strip(),
@@ -439,14 +450,25 @@ class Ledger:
             raise NotFoundError("account not found")
         return account
 
-    def list_accounts(self, owner_key_id: str | None = None) -> list[Account]:
+    def list_accounts(
+        self,
+        owner_key_id: str | None = None,
+        account_type: AccountType | None = None,
+        currency: str | None = None,
+    ) -> list[Account]:
         # Insertion order is creation order (loaded by rowid after a
         # restart), so list ordering is stable oldest first even when
-        # created_at timestamps tie.
+        # created_at timestamps tie. Filters are exact matches and run
+        # before pagination, so a page total counts the filtered set.
+        wanted_currency = (
+            normalize_currency(currency) if currency is not None else None
+        )
         return [
             a
             for a in self.accounts.values()
-            if owner_key_id is None or a.owner_key_id == owner_key_id
+            if (owner_key_id is None or a.owner_key_id == owner_key_id)
+            and (account_type is None or a.type == account_type)
+            and (wanted_currency is None or a.currency == wanted_currency)
         ]
 
     @staticmethod
@@ -467,9 +489,18 @@ class Ledger:
         owner_key_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        account_type: AccountType | None = None,
+        currency: str | None = None,
     ) -> Page:
-        """One page of accounts, oldest first, scoped to the owner."""
-        return self._page(self.list_accounts(owner_key_id), limit, offset)
+        """One page of accounts, oldest first, scoped to the owner.
+
+        Optional exact type and currency filters narrow the set before
+        paging, so total and has_more describe the filtered accounts.
+        """
+        accounts = self.list_accounts(
+            owner_key_id, account_type=account_type, currency=currency
+        )
+        return self._page(accounts, limit, offset)
 
     # Entries ------------------------------------------------------------
     def post_entry(

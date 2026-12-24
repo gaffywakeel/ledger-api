@@ -229,8 +229,25 @@ def list_accounts(
     key: Annotated[ApiKey, Depends(require_read)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    type: Annotated[AccountType | None, Query()] = None,
+    currency: Annotated[
+        str | None, Query(min_length=3, max_length=3)
+    ] = None,
 ) -> dict:
-    page = ledger.list_accounts_page(key.id, limit=limit, offset=offset)
+    # type is validated against the account types by the enum, and
+    # currency by the same 3 letter rule as account creation, so an
+    # invalid filter is a 422 rather than an empty page. Filters run
+    # before pagination, so total and has_more count filtered accounts.
+    try:
+        page = ledger.list_accounts_page(
+            key.id,
+            limit=limit,
+            offset=offset,
+            account_type=type,
+            currency=currency,
+        )
+    except LedgerError as exc:
+        raise _raise_for(exc) from None
     return {
         "accounts": [account_out(a, key.id) for a in page.items],
         "total": page.total,
