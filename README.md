@@ -16,7 +16,8 @@ with reversing entries, and idempotency keys make retries safe.
 - Balances and trial balance derived from entries, never stored counters,
   with per currency debit and credit totals
 - Account statements with running balances and pagination
-- Paginated account and entry lists, oldest first
+- Paginated account and entry lists, oldest first, with account
+  filtering by type and currency
 - API keys hashed at rest, shown once, per key rate limiting, with read
   and write scopes
 - Each API key sees only its own accounts and entries
@@ -104,6 +105,22 @@ and only ever count and return the calling key's own books.
 
 ```bash
 curl -H "X-API-Key: $KEY" "http://localhost:8000/entries?limit=2&offset=2"
+```
+
+`GET /accounts` also takes exact `type` and `currency` filters, alone
+or together. `type` must be one of asset, liability, equity, revenue,
+or expense. `currency` must be a 3 letter code, the same rule as
+account creation, and lowercase is fine since codes are stored
+uppercase. An invalid filter is rejected with 422, not an empty page.
+Filtering runs before pagination, so `total` and `has_more` count only
+the filtered accounts. A filter with no match returns an empty list
+with `total` 0 and `has_more` false, in the same shape as above.
+Filtering never widens what a key can see: it only narrows the calling
+key's own accounts, and the `read` scope still applies.
+
+```bash
+curl -H "X-API-Key: $KEY" \
+  "http://localhost:8000/accounts?type=asset&currency=NGN&limit=2"
 ```
 
 ## Account statements
