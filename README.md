@@ -17,7 +17,8 @@ with reversing entries, and idempotency keys make retries safe.
   with per currency debit and credit totals
 - Account statements with running balances and pagination
 - Paginated account and entry lists, oldest first, with account
-  filtering by type and currency
+  filtering by type and currency and entry filtering by account and
+  currency
 - API keys hashed at rest, shown once, per key rate limiting, with read
   and write scopes
 - Each API key sees only its own accounts and entries
@@ -121,6 +122,26 @@ key's own accounts, and the `read` scope still applies.
 ```bash
 curl -H "X-API-Key: $KEY" \
   "http://localhost:8000/accounts?type=asset&currency=NGN&limit=2"
+```
+
+`GET /entries` takes `account_id` and `currency` filters, alone or
+together. `account_id` keeps only entries with a line on that account,
+debit or credit. `currency` must be a 3 letter code, the same rule as
+account creation, and lowercase is fine since codes are stored
+uppercase; an entry matches when its lines are in that currency, and
+all lines of an entry already share one. An invalid currency is
+rejected with 422, not an empty page. Both filters together intersect,
+so an account in one currency filtered by another returns nothing.
+Filtering runs before pagination, so `total` and `has_more` count only
+the filtered entries, still oldest first in the same shape as above.
+Filtering never widens what a key can see: it only narrows the calling
+key's own entries, the `read` scope still applies, and an account owned
+by another key, or an unknown one, returns an empty page with `total`
+0, exactly like a filter with no match, so ids do not leak.
+
+```bash
+curl -H "X-API-Key: $KEY" \
+  "http://localhost:8000/entries?account_id=$ACCOUNT_ID&currency=NGN&limit=2"
 ```
 
 ## Account statements
