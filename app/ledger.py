@@ -192,8 +192,8 @@ def normalize_currency(currency: str) -> str:
     """Return the stored form of a currency code, or raise.
 
     The one rule for currency codes everywhere: three letters, stored
-    uppercase. Account creation and account list filtering share it, so
-    a code that cannot be created cannot be filtered by either.
+    uppercase. Account creation and list filtering share it, so a code
+    that cannot be created cannot be filtered by either.
     """
     normalized = currency.strip().upper()
     if len(normalized) != 3 or not normalized.isalpha():
@@ -582,22 +582,63 @@ class Ledger:
             raise NotFoundError("entry not found")
         return entry
 
-    def list_entries(self, owner_key_id: str | None = None) -> list[JournalEntry]:
-        # Insertion order is posting order, like accounts above.
-        return [
-            e
-            for e in self.entries.values()
-            if owner_key_id is None or e.owner_key_id == owner_key_id
-        ]
+    def list_entries(
+        self,
+        owner_key_id: str | None = None,
+        account_id: str | None = None,
+        currency: str | None = None,
+    ) -> list[JournalEntry]:
+        # Insertion order is posting order, like accounts above. Filters
+        # are exact matches and run before pagination, so a page total
+        # counts the filtered set.
+        wanted_currency = (
+            normalize_currency(currency) if currency is not None else None
+        )
+        if account_id is not None and owner_key_id is not None:
+            account = self.accounts.get(account_id)
+            # Another owner's account, or an unknown one, matches
+            # nothing, so the filter never leaks that the id exists.
+            if account is None or account.owner_key_id != owner_key_id:
+                return []
+        entries = []
+        for entry in self.entries.values():
+            if owner_key_id is not None and entry.owner_key_id != owner_key_id:
+                continue
+            if account_id is not None and not any(
+                line.account_id == account_id for line in entry.lines
+            ):
+                continue
+            if wanted_currency is not None and not (
+                entry.lines
+                and all(
+                    (account := self.accounts.get(line.account_id)) is not None
+                    and account.currency == wanted_currency
+                    for line in entry.lines
+                )
+            ):
+                # All lines share one currency, checked at posting, so
+                # the entry is in that currency or it is not.
+                continue
+            entries.append(entry)
+        return entries
 
     def list_entries_page(
         self,
         owner_key_id: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        account_id: str | None = None,
+        currency: str | None = None,
     ) -> Page:
-        """One page of entries, oldest first, scoped to the owner."""
-        return self._page(self.list_entries(owner_key_id), limit, offset)
+        """One page of entries, oldest first, scoped to the owner.
+
+        Optional account and currency filters narrow the set before
+        paging, so total and has_more describe the filtered entries.
+        """
+        entries = self.list_entries(
+            owner_key_id, account_id=account_id, currency=currency
+        )
+        return self._page(entries, limit, offset)
 
     def reverse_entry(
         self,

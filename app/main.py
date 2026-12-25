@@ -324,8 +324,28 @@ def list_entries(
     key: Annotated[ApiKey, Depends(require_read)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    account_id: Annotated[
+        str | None, Query(min_length=1, max_length=64)
+    ] = None,
+    currency: Annotated[
+        str | None, Query(min_length=3, max_length=3)
+    ] = None,
 ) -> dict:
-    page = ledger.list_entries_page(key.id, limit=limit, offset=offset)
+    # Currency is validated by the same 3 letter rule as account
+    # creation, so an invalid filter is a 422 rather than an empty
+    # page. An account owned by another key, or an unknown one, simply
+    # matches nothing. Filters run before pagination, so total and
+    # has_more count filtered entries.
+    try:
+        page = ledger.list_entries_page(
+            key.id,
+            limit=limit,
+            offset=offset,
+            account_id=account_id,
+            currency=currency,
+        )
+    except LedgerError as exc:
+        raise _raise_for(exc) from None
     return {
         "entries": [entry_out(e) for e in page.items],
         "total": page.total,

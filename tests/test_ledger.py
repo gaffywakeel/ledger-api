@@ -1129,3 +1129,238 @@ def test_api_accounts_filter_rejects_invalid_values(client):
         led.list_accounts_page(currency="NG")
     with pytest.raises(LedgerError, match="3 letter"):
         led.list_accounts(currency="N1N")
+
+
+def _entry_filter_book(client, headers):
+    """NGN and USD entries across three asset accounts, oldest first."""
+    book = _filter_book(client, headers)
+    posted = []
+    for cash, revenue, amount, key in (
+        (book["cash"], book["sales"], 1000, "entry-filter-1"),
+        (book["bank"], book["sales"], 2000, "entry-filter-2"),
+        (book["usd_cash"], book["usd_sales"], 3000, "entry-filter-3"),
+        (book["cash"], book["sales"], 4000, "entry-filter-4"),
+        (book["usd_cash"], book["usd_sales"], 5000, "entry-filter-5"),
+    ):
+        response = _post_entry_api(client, headers, cash, revenue, amount, key)
+        assert response.status_code == 201
+        posted.append(response.json()["id"])
+    return book, posted
+
+
+def test_api_entries_filter_by_account(client):
+    headers = _sandbox_headers(client)
+    book, posted = _entry_filter_book(client, headers)
+
+    body = client.get(
+        "/entries", params={"account_id": book["cash"]["id"]}, headers=headers
+    ).json()
+    # Only entries with a line on Cash, oldest first.
+    assert [e["id"] for e in body["entries"]] == [posted[0], posted[3]]
+    assert body["total"] == 2
+    assert body["limit"] == 50
+    assert body["offset"] == 0
+    assert body["has_more"] is False
+
+    # The revenue side matches too, not just the debit line.
+    sales = client.get(
+        "/entries", params={"account_id": book["sales"]["id"]}, headers=headers
+    ).json()
+    assert [e["id"] for e in sales["entries"]] == [posted[0], posted[1], posted[3]]
+    assert sales["total"] == 3
+
+    # No filter still returns everything, in the same shape as before.
+    everything = client.get("/entries", headers=headers).json()
+    assert [e["id"] for e in everything["entries"]] == posted
+    assert everything["total"] == 5
+    assert set(everything) == {"entries", "total", "limit", "offset", "has_more"}
+
+
+def test_api_entries_filter_by_currency(client):
+    headers = _sandbox_headers(client)
+    _book, posted = _entry_filter_book(client, headers)
+
+    body = client.get(
+        "/entries", params={"currency": "USD"}, headers=headers
+    ).json()
+    assert [e["id"] for e in body["entries"]] == [posted[2], posted[4]]
+    assert body["total"] == 2
+    assert body["has_more"] is False
+
+    ngn = client.get(
+        "/entries", params={"currency": "NGN"}, headers=headers
+    ).json()
+    assert [e["id"] for e in ngn["entries"]] == [posted[0], posted[1], posted[3]]
+    assert ngn["total"] == 3
+
+    # Currency codes are stored uppercase, so a lowercase filter matches
+    # the same entries instead of reading as no match.
+    lower = client.get(
+        "/entries", params={"currency": "usd"}, headers=headers
+    ).json()
+    assert [e["id"] for e in lower["entries"]] == [posted[2], posted[4]]
+    assert lower["total"] == 2
+
+    # A well formed currency with no entries is an empty page, not 422.
+    empty = client.get(
+        "/entries", params={"currency": "EUR"}, headers=headers
+    )
+    assert empty.status_code == 200
+    assert empty.json() == {
+        "entries": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
+
+
+def test_api_entries_filter_by_account_and_currency(client):
+    headers = _sandbox_headers(client)
+    book, posted = _entry_filter_book(client, headers)
+
+    body = client.get(
+        "/entries",
+        params={"account_id": book["cash"]["id"], "currency": "NGN"},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in body["entries"]] == [posted[0], posted[3]]
+    assert body["total"] == 2
+
+    single = client.get(
+        "/entries",
+        params={"account_id": book["usd_cash"]["id"], "currency": "usd"},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in single["entries"]] == [posted[2], posted[4]]
+    assert single["total"] == 2
+
+    # The filters intersect: Cash has entries and USD has entries, but
+    # no entry is both, so the page is empty rather than either set.
+    crossed = client.get(
+        "/entries",
+        params={"account_id": book["cash"]["id"], "currency": "USD"},
+        headers=headers,
+    )
+    assert crossed.status_code == 200
+    assert crossed.json() == {
+        "entries": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
+
+
+def test_api_entries_filter_applies_before_pagination(client):
+    headers = _sandbox_headers(client)
+    book, posted = _entry_filter_book(client, headers)
+
+    # 3 NGN entries over pages of 2: total and has_more describe the
+    # filtered set, not all 5 entries, with no overlap or gaps.
+    pages = [
+        client.get(
+            "/entries",
+            params={"currency": "NGN", "limit": 2, "offset": offset},
+            headers=headers,
+        ).json()
+        for offset in (0, 2, 4)
+    ]
+    assert [e["id"] for page in pages for e in page["entries"]] == [
+        posted[0],
+        posted[1],
+        posted[3],
+    ]
+    assert [len(page["entries"]) for page in pages] == [2, 1, 0]
+    assert [page["total"] for page in pages] == [3, 3, 3]
+    assert [page["has_more"] for page in pages] == [True, False, False]
+
+    # Same under an account filter: 3 Sales entries, one per page.
+    first = client.get(
+        "/entries",
+        params={"account_id": book["sales"]["id"], "limit": 1, "offset": 0},
+        headers=headers,
+    ).json()
+    last = client.get(
+        "/entries",
+        params={"account_id": book["sales"]["id"], "limit": 1, "offset": 2},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in first["entries"]] == [posted[0]]
+    assert first["total"] == 3
+    assert first["has_more"] is True
+    assert [e["id"] for e in last["entries"]] == [posted[3]]
+    assert last["total"] == 3
+    assert last["has_more"] is False
+
+
+def test_api_entries_filter_by_other_owners_account_is_empty(client):
+    alice = _sandbox_headers(client)
+    bob = _sandbox_headers(client)
+    book, _posted = _entry_filter_book(client, alice)
+
+    # Bob filtering by Alice's account gets the same empty page as an
+    # unknown id, so the filter never leaks that her account exists.
+    for account_id in (book["cash"]["id"], "no-such-account"):
+        response = client.get(
+            "/entries", params={"account_id": account_id}, headers=bob
+        )
+        assert response.status_code == 200, account_id
+        assert response.json() == {
+            "entries": [],
+            "total": 0,
+            "limit": 50,
+            "offset": 0,
+            "has_more": False,
+        }
+
+    # Alice filtering by an unknown id reads the same way.
+    unknown = client.get(
+        "/entries", params={"account_id": "no-such-account"}, headers=alice
+    ).json()
+    assert unknown["entries"] == []
+    assert unknown["total"] == 0
+
+    # Bob's currency filter counts only his own empty books too.
+    assert client.get(
+        "/entries", params={"currency": "NGN"}, headers=bob
+    ).json()["total"] == 0
+
+    # No key is still 401, filtered or not.
+    assert client.get(
+        "/entries", params={"account_id": book["cash"]["id"]}
+    ).status_code == 401
+    assert client.get(
+        "/entries", params={"currency": "NGN"}
+    ).status_code == 401
+
+
+def test_api_entries_filter_rejects_invalid_currency(client):
+    headers = _sandbox_headers(client)
+    book, _posted = _entry_filter_book(client, headers)
+
+    for params in (
+        {"currency": "NG"},
+        {"currency": "NGNX"},
+        {"currency": "N1N"},
+        {"currency": "123"},
+        {"currency": ""},
+        {"account_id": book["cash"]["id"], "currency": "NG"},
+        {"account_id": ""},
+    ):
+        response = client.get("/entries", params=params, headers=headers)
+        assert response.status_code == 422, params
+
+    # A well formed currency is accepted in either case.
+    for currency in ("NGN", "ngn", "USD", "usd"):
+        response = client.get(
+            "/entries", params={"currency": currency}, headers=headers
+        )
+        assert response.status_code == 200, currency
+
+    # The core rejects a malformed currency the same way.
+    led = Ledger()
+    with pytest.raises(LedgerError, match="3 letter"):
+        led.list_entries_page(currency="NG")
+    with pytest.raises(LedgerError, match="3 letter"):
+        led.list_entries(currency="N1N")
