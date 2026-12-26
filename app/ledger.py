@@ -12,12 +12,13 @@ them, so one sandbox visitor cannot see or touch another visitor's books.
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 
@@ -199,6 +200,62 @@ def normalize_currency(currency: str) -> str:
     if len(normalized) != 3 or not normalized.isalpha():
         raise LedgerError("currency must be a 3 letter code")
     return normalized
+
+
+def _as_utc(value: datetime) -> datetime:
+    # Entry timestamps are stored timezone aware in UTC. A bound with
+    # no offset is read as UTC, the same clock created_at is reported
+    # in, and an aware bound is converted so offsets compare correctly.
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def normalize_created_bound(
+    value: datetime | str | None, name: str
+) -> datetime | None:
+    """Return a created_at filter bound in UTC, or raise.
+
+    Bounds are ISO 8601 datetimes, so a time part is required and a
+    bare date or epoch number is rejected. A bound with no offset is
+    treated as UTC. Fractions finer than a microsecond are rounded
+    up, which keeps comparisons exact against entry timestamps,
+    themselves microsecond precision.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _as_utc(value)
+    if not isinstance(value, str):
+        raise LedgerError(f"{name} must be an ISO 8601 datetime")
+    text = value.strip()
+    if not any(sep in text for sep in ("T", "t", " ")):
+        raise LedgerError(f"{name} must be an ISO 8601 datetime")
+    if text.endswith("z"):
+        text = text[:-1] + "Z"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise LedgerError(f"{name} must be an ISO 8601 datetime") from None
+    fraction = re.search(r"\.(\d+)", text)
+    if fraction and len(fraction.group(1)) > 6 and any(
+        digit != "0" for digit in fraction.group(1)[6:]
+    ):
+        parsed += timedelta(microseconds=1)
+    return _as_utc(parsed)
+
+
+def _validate_created_range(
+    created_after: datetime | str | None,
+    created_before: datetime | str | None,
+) -> tuple[datetime | None, datetime | None]:
+    after = normalize_created_bound(created_after, "created_after")
+    before = normalize_created_bound(created_before, "created_before")
+    # created_after is inclusive and created_before is exclusive, so
+    # equal bounds describe an empty range, not a single instant.
+    if after is not None and before is not None and after >= before:
+        raise LedgerError("created_after must be before created_before")
+    return after, before
 
 
 _SCHEMA = """
@@ -587,13 +644,17 @@ class Ledger:
         owner_key_id: str | None = None,
         account_id: str | None = None,
         currency: str | None = None,
+        created_after: datetime | str | None = None,
+        created_before: datetime | str | None = None,
     ) -> list[JournalEntry]:
         # Insertion order is posting order, like accounts above. Filters
-        # are exact matches and run before pagination, so a page total
-        # counts the filtered set.
+        # intersect and run before pagination, so a page total counts
+        # the filtered set. created_after is inclusive and
+        # created_before is exclusive, on the entry created_at.
         wanted_currency = (
             normalize_currency(currency) if currency is not None else None
         )
+        after, before = _validate_created_range(created_after, created_before)
         if account_id is not None and owner_key_id is not None:
             account = self.accounts.get(account_id)
             # Another owner's account, or an unknown one, matches
@@ -619,6 +680,12 @@ class Ledger:
                 # All lines share one currency, checked at posting, so
                 # the entry is in that currency or it is not.
                 continue
+            if after is not None or before is not None:
+                created_at = _as_utc(entry.created_at)
+                if after is not None and created_at < after:
+                    continue
+                if before is not None and created_at >= before:
+                    continue
             entries.append(entry)
         return entries
 
@@ -629,14 +696,22 @@ class Ledger:
         offset: int = 0,
         account_id: str | None = None,
         currency: str | None = None,
+        created_after: datetime | str | None = None,
+        created_before: datetime | str | None = None,
     ) -> Page:
         """One page of entries, oldest first, scoped to the owner.
 
-        Optional account and currency filters narrow the set before
-        paging, so total and has_more describe the filtered entries.
+        Optional account, currency, and created_at range filters
+        narrow the set before paging, so total and has_more describe
+        the filtered entries. created_after is inclusive and
+        created_before is exclusive.
         """
         entries = self.list_entries(
-            owner_key_id, account_id=account_id, currency=currency
+            owner_key_id,
+            account_id=account_id,
+            currency=currency,
+            created_after=created_after,
+            created_before=created_before,
         )
         return self._page(entries, limit, offset)
 

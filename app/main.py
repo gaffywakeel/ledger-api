@@ -330,12 +330,36 @@ def list_entries(
     currency: Annotated[
         str | None, Query(min_length=3, max_length=3)
     ] = None,
+    created_after: Annotated[
+        str | None,
+        Query(
+            min_length=1,
+            max_length=64,
+            description=(
+                "ISO 8601 datetime, inclusive. "
+                "No offset means UTC."
+            ),
+        ),
+    ] = None,
+    created_before: Annotated[
+        str | None,
+        Query(
+            min_length=1,
+            max_length=64,
+            description=(
+                "ISO 8601 datetime, exclusive. "
+                "No offset means UTC."
+            ),
+        ),
+    ] = None,
 ) -> dict:
     # Currency is validated by the same 3 letter rule as account
-    # creation, so an invalid filter is a 422 rather than an empty
-    # page. An account owned by another key, or an unknown one, simply
-    # matches nothing. Filters run before pagination, so total and
-    # has_more count filtered entries.
+    # creation, and the created bounds must be ISO 8601 datetimes
+    # forming a non empty range, so an invalid filter is a 422
+    # rather than an empty page. An account owned by another key, or
+    # an unknown one, simply matches nothing. Filters intersect and
+    # run before pagination, so total and has_more count filtered
+    # entries.
     try:
         page = ledger.list_entries_page(
             key.id,
@@ -343,6 +367,8 @@ def list_entries(
             offset=offset,
             account_id=account_id,
             currency=currency,
+            created_after=created_after,
+            created_before=created_before,
         )
     except LedgerError as exc:
         raise _raise_for(exc) from None

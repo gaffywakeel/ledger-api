@@ -1364,3 +1364,262 @@ def test_api_entries_filter_rejects_invalid_currency(client):
         led.list_entries_page(currency="NG")
     with pytest.raises(LedgerError, match="3 letter"):
         led.list_entries(currency="N1N")
+
+
+def _pin_entry_times(posted):
+    """Pin the five filter book entries to known UTC hours, oldest first."""
+    for entry_id, hour in zip(posted, (9, 10, 11, 12, 13), strict=True):
+        main.ledger.entries[entry_id].created_at = datetime(
+            2026, 12, 20, hour, tzinfo=UTC
+        )
+
+
+def test_api_entries_filter_by_created_range_boundaries(client):
+    headers = _sandbox_headers(client)
+    _book, posted = _entry_filter_book(client, headers)
+    _pin_entry_times(posted)
+
+    # created_after is inclusive: the 10:00 entry itself matches.
+    after = client.get(
+        "/entries",
+        params={"created_after": "2026-12-20T10:00:00Z"},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in after["entries"]] == posted[1:]
+    assert after["total"] == 4
+    assert after["has_more"] is False
+    assert set(after) == {"entries", "total", "limit", "offset", "has_more"}
+
+    # created_before is exclusive: the 12:00 entry itself does not.
+    before = client.get(
+        "/entries",
+        params={"created_before": "2026-12-20T12:00:00+00:00"},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in before["entries"]] == posted[:3]
+    assert before["total"] == 3
+
+    # Both bounds together keep the half open window [10:00, 12:00).
+    window = client.get(
+        "/entries",
+        params={
+            "created_after": "2026-12-20T10:00:00Z",
+            "created_before": "2026-12-20T12:00:00Z",
+        },
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in window["entries"]] == [posted[1], posted[2]]
+    assert window["total"] == 2
+
+    # A bound with no offset is read as UTC, the clock created_at
+    # is reported in, so it matches the Z form exactly.
+    naive = client.get(
+        "/entries",
+        params={"created_after": "2026-12-20T10:00:00"},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in naive["entries"]] == posted[1:]
+
+    # An offset bound is converted: 11:00 at +01:00 is 10:00 UTC.
+    offset = client.get(
+        "/entries",
+        params={"created_after": "2026-12-20T11:00:00+01:00"},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in offset["entries"]] == posted[1:]
+
+    # Fractions finer than a microsecond round up, so a bound just
+    # past 10:00 still excludes the 10:00 entry itself.
+    fine = client.get(
+        "/entries",
+        params={"created_after": "2026-12-20T10:00:00.0000001Z"},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in fine["entries"]] == posted[2:]
+
+    # A valid range with nothing in it is an empty page, not 422.
+    empty = client.get(
+        "/entries",
+        params={
+            "created_after": "2026-12-21T00:00:00Z",
+            "created_before": "2026-12-22T00:00:00Z",
+        },
+        headers=headers,
+    )
+    assert empty.status_code == 200
+    assert empty.json() == {
+        "entries": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
+
+
+def test_api_entries_created_range_intersects_other_filters(client):
+    headers = _sandbox_headers(client)
+    book, posted = _entry_filter_book(client, headers)
+    _pin_entry_times(posted)
+    window = {
+        "created_after": "2026-12-20T10:00:00Z",
+        "created_before": "2026-12-20T13:00:00Z",
+    }
+    # Window alone: 10:00, 11:00 and 12:00 entries.
+    # With currency NGN only the 10:00 and 12:00 entries stay.
+    ngn = client.get(
+        "/entries", params={**window, "currency": "NGN"}, headers=headers
+    ).json()
+    assert [e["id"] for e in ngn["entries"]] == [posted[1], posted[3]]
+    assert ngn["total"] == 2
+
+    # With the Cash account only the 12:00 entry stays, since the
+    # other Cash entry is at 09:00, before the window.
+    cash = client.get(
+        "/entries",
+        params={**window, "account_id": book["cash"]["id"]},
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in cash["entries"]] == [posted[3]]
+    assert cash["total"] == 1
+
+    # All three filters together still intersect.
+    both = client.get(
+        "/entries",
+        params={
+            **window,
+            "account_id": book["usd_cash"]["id"],
+            "currency": "USD",
+        },
+        headers=headers,
+    ).json()
+    assert [e["id"] for e in both["entries"]] == [posted[2]]
+    assert both["total"] == 1
+
+    # Intersecting down to nothing is an empty page, not an error.
+    crossed = client.get(
+        "/entries",
+        params={**window, "account_id": book["cash"]["id"], "currency": "USD"},
+        headers=headers,
+    )
+    assert crossed.status_code == 200
+    assert crossed.json()["entries"] == []
+    assert crossed.json()["total"] == 0
+
+
+def test_api_entries_created_range_applies_before_pagination(client):
+    headers = _sandbox_headers(client)
+    _book, posted = _entry_filter_book(client, headers)
+    _pin_entry_times(posted)
+
+    # 4 entries at or after 10:00 over pages of 3: total and
+    # has_more describe the filtered set, not all 5 entries.
+    pages = [
+        client.get(
+            "/entries",
+            params={
+                "created_after": "2026-12-20T10:00:00Z",
+                "limit": 3,
+                "offset": offset,
+            },
+            headers=headers,
+        ).json()
+        for offset in (0, 3, 6)
+    ]
+    assert [e["id"] for page in pages for e in page["entries"]] == posted[1:]
+    assert [len(page["entries"]) for page in pages] == [3, 1, 0]
+    assert [page["total"] for page in pages] == [4, 4, 4]
+    assert [page["has_more"] for page in pages] == [True, False, False]
+
+
+def test_api_entries_created_range_rejects_invalid_and_reversed(client):
+    headers = _sandbox_headers(client)
+    _book, posted = _entry_filter_book(client, headers)
+    _pin_entry_times(posted)
+
+    for params in (
+        {"created_after": "not-a-datetime"},
+        {"created_before": "2026-13-20T10:00:00Z"},
+        {"created_after": "2026-12-20"},
+        {"created_after": "1700000000"},
+        {"created_after": ""},
+        {"created_before": "  "},
+        # Equal bounds are an empty range, since after is inclusive
+        # and before is exclusive.
+        {
+            "created_after": "2026-12-20T10:00:00Z",
+            "created_before": "2026-12-20T10:00:00Z",
+        },
+        # Reversed, including when offsets hide it: 11:00+01:00 is
+        # 10:00 UTC, so this range runs backwards.
+        {
+            "created_after": "2026-12-20T12:00:00Z",
+            "created_before": "2026-12-20T10:00:00Z",
+        },
+        {
+            "created_after": "2026-12-20T10:30:00Z",
+            "created_before": "2026-12-20T11:00:00+01:00",
+        },
+    ):
+        response = client.get("/entries", params=params, headers=headers)
+        assert response.status_code == 422, params
+
+    # The core rejects the same way, with datetime bounds too.
+    led = Ledger()
+    with pytest.raises(LedgerError, match="ISO 8601"):
+        led.list_entries_page(created_after="2026-12-20")
+    with pytest.raises(LedgerError, match="must be before"):
+        led.list_entries(
+            created_after=datetime(2026, 12, 20, 10, tzinfo=UTC),
+            created_before=datetime(2026, 12, 20, 10, tzinfo=UTC),
+        )
+
+
+def test_api_entries_created_range_keeps_isolation_and_read_scope(client):
+    alice = _sandbox_headers(client)
+    bob = _sandbox_headers(client)
+    _book, posted = _entry_filter_book(client, alice)
+    _pin_entry_times(posted)
+    window = {
+        "created_after": "2026-12-20T00:00:00Z",
+        "created_before": "2026-12-21T00:00:00Z",
+    }
+
+    # The window covers all of Alice's entries, and none of Bob's
+    # empty books leak into it.
+    assert client.get(
+        "/entries", params=window, headers=alice
+    ).json()["total"] == 5
+    bob_page = client.get("/entries", params=window, headers=bob)
+    assert bob_page.status_code == 200
+    assert bob_page.json() == {
+        "entries": [],
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "has_more": False,
+    }
+
+    # No key is still 401, filtered or not.
+    assert client.get("/entries", params=window).status_code == 401
+
+    # A read only key can use the range on its own books.
+    issued = client.post("/sandbox/api-keys", json={"scopes": ["read"]})
+    reader = {"X-API-Key": issued.json()["api_key"]}
+    owner = main.ledger.authenticate(issued.json()["api_key"]).id
+    cash = main.ledger.create_account(
+        "Cash", AccountType.ASSET, "NGN", owner_key_id=owner
+    )
+    revenue = main.ledger.create_account(
+        "Sales", AccountType.REVENUE, "NGN", owner_key_id=owner
+    )
+    entry = main.ledger.post_entry(
+        "Sale",
+        [Line(cash.id, debit_minor=100), Line(revenue.id, credit_minor=100)],
+        "reader-range-1",
+        owner_key_id=owner,
+    )
+    entry.created_at = datetime(2026, 12, 20, 10, tzinfo=UTC)
+    read_page = client.get("/entries", params=window, headers=reader)
+    assert read_page.status_code == 200
+    assert [e["id"] for e in read_page.json()["entries"]] == [entry.id]
+    assert read_page.json()["total"] == 1
