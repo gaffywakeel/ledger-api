@@ -17,8 +17,8 @@ with reversing entries, and idempotency keys make retries safe.
   with per currency debit and credit totals
 - Account statements with running balances and pagination
 - Paginated account and entry lists, oldest first, with account
-  filtering by type and currency and entry filtering by account and
-  currency
+  filtering by type and currency and entry filtering by account,
+  currency, and created date range
 - API keys hashed at rest, shown once, per key rate limiting, with read
   and write scopes
 - Each API key sees only its own accounts and entries
@@ -142,6 +142,28 @@ by another key, or an unknown one, returns an empty page with `total`
 ```bash
 curl -H "X-API-Key: $KEY" \
   "http://localhost:8000/entries?account_id=$ACCOUNT_ID&currency=NGN&limit=2"
+```
+
+`GET /entries` also takes `created_after` and `created_before`
+bounds on the entry `created_at`, alone or together, and they
+intersect with the account and currency filters. Bounds are ISO 8601
+datetimes, so a time part is required and a bare date or epoch number
+is rejected with 422. `created_after` is inclusive and
+`created_before` is exclusive, so a day reads as after midnight and
+before the next midnight with no overlap between days. A bound with
+no offset is read as UTC, the clock `created_at` is reported in, and
+a bound with an offset is converted, so `2026-12-20T11:00:00+01:00`
+means 10:00 UTC. Equal bounds, or `created_after` at or after
+`created_before`, are an empty or reversed range and are rejected
+with 422, not an empty page. A valid range with nothing in it
+returns an empty list with `total` 0 and `has_more` false, in the
+same shape as above. Filtering runs before pagination, so `total`
+and `has_more` count only the entries in range, and it only ever
+narrows the calling key's own entries under the `read` scope.
+
+```bash
+curl -H "X-API-Key: $KEY" \
+  "http://localhost:8000/entries?created_after=2026-12-20T00:00:00Z&created_before=2026-12-21T00:00:00Z"
 ```
 
 ## Account statements
